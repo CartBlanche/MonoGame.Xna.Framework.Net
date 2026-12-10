@@ -12,6 +12,15 @@ It keeps the familiar Microsoft.Xna.Framework.Net and GamerServices APIs while m
 - Keep message contracts shared across all back-ends.
 - Make host/find/join/message flows easy to test end-to-end.
 
+## Games using the library
+
+Published games that use MonoGame.Xna.Framework.Net for their networking:
+
+- [Catapult Wars](https://softsavage.itch.io/catapult-wars)
+- [Vector Rumble](https://softsavage.itch.io/vector-rumble)
+
+More to come. If you have shipped a game with this library, open an issue or a pull request to add it here.
+
 ## Repository layout
 
 - Core/: core package — `Net/` (networking types, messages, abstractions, adapters, factories, and services) and `GamerServices/` (XNA-style gamer, guide, and leaderboard services).
