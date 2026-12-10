@@ -65,6 +65,9 @@ How closely this library follows XNA Game Studio 4.0's `Microsoft.Xna.Framework.
 | `WriteArbitratedLeaderboard`, `WriteTrueSkill`, `WriteUnarbitratedLeaderboard` | n/a | |
 | (none) | Extra | `CreateAsync` with a `password`, `JoinAsync` with a `password`, `Password`, `IsPasswordProtected`, `Leave`, `Cancel`, `DisposeAsync`, `MessageReceived`, `EventDispatchMode`, `Logger`, `Diagnostics`, `NetworkTransport` |
 
+Extra, since 1.0.0-preview.2: `NotRespondingTimeout` and the events `GamerNotResponding` and `GamerResponding`, which tell a game that a gamer has gone quiet
+(see `NetworkGamer.TimeSinceLastHeard`) before the session gives up on them.
+
 ### `NetworkGamer` and `LocalNetworkGamer`
 
 `NetworkGamer` derives from `Gamer`, as in XNA.
@@ -79,7 +82,7 @@ How closely this library follows XNA Game Studio 4.0's `Microsoft.Xna.Framework.
 | `IsDataAvailable`, `ReceiveData`, `SendData` | Yes | On every `NetworkGamer`, not only `LocalNetworkGamer` (a superset) |
 | `SignedInGamer` | Yes | On every `NetworkGamer`; `null` for remote gamers |
 | `LocalNetworkGamer.EnableSendVoice`, `SendPartyInvites` | Missing | |
-| (none) | Extra | `GamerId` (string, unique across machines), `UnacknowledgedAge` |
+| (none) | Extra | `GamerId` (string, unique across machines), `UnacknowledgedAge`, `TimeSinceLastHeard` |
 
 ### `AvailableNetworkSession` and `QualityOfService`
 

@@ -2,6 +2,24 @@
 
 Newest first. See `VERSIONING.md` for what a version number means.
 
+## 1.0.0-preview.2 (not yet published)
+
+Wire protocol **1**, unchanged: nothing new goes on the wire. The packages carry this version together, as before.
+
+### Added
+
+- **A gamer who has gone quiet can be reported to the player.** The session already sends a heartbeat every 3 seconds and drops a gamer
+  after about 9 seconds without hearing from them. Now a game can also be told earlier, and decide whether to tell the player:
+  - `NetworkGamer.TimeSinceLastHeard`: how long since anything (game data or a heartbeat) came from this gamer. Zero for a local gamer
+    and in a `Local` session.
+  - `NetworkSession.NotRespondingTimeout` (default 5 seconds, must be above zero): how long a remote gamer may be silent first.
+    Under about 4 seconds it would report healthy connections; 9 seconds or more never fires, because the session drops the gamer first.
+  - `NetworkSession.GamerNotResponding` (`GamerNotRespondingEventArgs`: `Gamer`, `SilentFor`), raised once from `Update()` when the
+    timeout passes, and `NetworkSession.GamerResponding` (`GamerRespondingEventArgs`: `Gamer`), raised when a gamer who was reported
+    is heard from again. A gamer who leaves instead gets `GamerLeft` as before, and no `GamerResponding`.
+  - A game that needs no message does nothing: nothing changes unless it subscribes. This is not part of XNA. A game no longer needs to
+    send its own pings to find out, which `UnacknowledgedAge` required (it only grows while reliable data is waiting for an answer).
+
 ## 1.0.0-preview.1 (not yet published)
 
 Wire protocol **1**. Nothing has been published before this, so the breaking changes below are relative to the development builds the

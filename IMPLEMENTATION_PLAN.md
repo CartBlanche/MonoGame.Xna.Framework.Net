@@ -368,6 +368,7 @@ The fetch tool could not read GitHub release or licence pages, so these are open
 
 | Date | Decision | Reason |
 |------|----------|--------|
+| 2026-12-06 | `1.0.0-preview.2` adds `NetworkGamer.TimeSinceLastHeard`, `NetworkSession.NotRespondingTimeout` and the events `GamerNotResponding` / `GamerResponding`; the games choose whether to tell the player | The heartbeat monitor already knew when each gamer was last heard from but kept it internal, so each game had to send its own pings (and `UnacknowledgedAge` only grows while reliable data is waiting). Reporting it from the library gives every game the same signal without new packets |
 | 2026-10-28 | Public XNA-shaped API is frozen; internals free to change | Compat goal and modern internals are not mutually exclusive |
 | 2026-10-28 | Plugin seam: option 1. Plugins supply transport, discovery and optional capabilities; `INetworkSession` removed/internalised in Phase 4 | Plugins should not re-implement lobby/ready/reliability |
 | 2026-10-28 | Phase 0 done. Original claim "CI never runs tests" retracted | CI had a test job; my grep was truncated |
