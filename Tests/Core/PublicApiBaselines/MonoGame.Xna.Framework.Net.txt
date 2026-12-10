@@ -117,6 +117,11 @@ interface GamerServices.IGuideSignInProvider
 interface GamerServices.ILeaderboardProvider
     abstract ReadAsync(GamerServices.LeaderboardIdentity identity, Int32 pageStart, Int32 pageSize, GamerServices.SignedInGamer pivotGamer = null, Threading.CancellationToken cancellationToken = null) : Threading.Tasks.Task<GamerServices.LeaderboardReader>
     abstract SubmitAsync(GamerServices.LeaderboardWriter writer, Threading.CancellationToken cancellationToken = null) : Threading.Tasks.Task
+interface GamerServices.IPurchaseProvider
+    abstract GetOwnedAsync(GamerServices.SignedInGamer gamer, Threading.CancellationToken cancellationToken = null) : Threading.Tasks.Task<Collections.Generic.IReadOnlyList<String>>
+    abstract GetProductsAsync(Collections.Generic.IEnumerable<String> ids, Threading.CancellationToken cancellationToken = null) : Threading.Tasks.Task<Collections.Generic.IReadOnlyList<GamerServices.StoreProduct>>
+    abstract PurchaseAsync(GamerServices.SignedInGamer gamer, String id, Threading.CancellationToken cancellationToken = null) : Threading.Tasks.Task<GamerServices.PurchaseStatus>
+    event OwnershipChanged : EventHandler
 class GamerServices.InviteAcceptedEventArgs : EventArgs
     ctor(GamerServices.SignedInGamer gamer, Boolean isCurrentSession)
     prop Gamer : GamerServices.SignedInGamer { get }
@@ -149,6 +154,15 @@ sealed class GamerServices.LeaderboardWriter
     prop Gamer : GamerServices.SignedInGamer { get }
     prop LeaderboardIdentity : GamerServices.LeaderboardIdentity { get }
     prop Score : Int64 { get; set }
+sealed class GamerServices.LocalPurchaseProvider : GamerServices.IPurchaseProvider
+    GetOwnedAsync(GamerServices.SignedInGamer gamer, Threading.CancellationToken cancellationToken = null) : Threading.Tasks.Task<Collections.Generic.IReadOnlyList<String>>
+    GetProductsAsync(Collections.Generic.IEnumerable<String> ids, Threading.CancellationToken cancellationToken = null) : Threading.Tasks.Task<Collections.Generic.IReadOnlyList<GamerServices.StoreProduct>>
+    Grant(GamerServices.SignedInGamer gamer, String id) : Boolean
+    PurchaseAsync(GamerServices.SignedInGamer gamer, String id, Threading.CancellationToken cancellationToken = null) : Threading.Tasks.Task<GamerServices.PurchaseStatus>
+    ctor()
+    ctor(String storagePath)
+    event OwnershipChanged : EventHandler
+    prop GrantOnPurchase : Boolean { get; set }
 enum GamerServices.MessageBoxIcon
     Alert = 3
     Error = 1
@@ -160,6 +174,30 @@ class GamerServices.NetworkException : Exception
     ctor(String message, Exception innerException)
 class GamerServices.NetworkNotAvailableException : GamerServices.NetworkException
     ctor()
+static class GamerServices.ProductCatalog
+    static Clear() : Void
+    static Contains(String id) : Boolean
+    static GetProductId(String storeId, GamerServices.StorePlatform platform) : String
+    static GetStoreId(String id, GamerServices.StorePlatform platform) : String
+    static Register(GamerServices.ProductDefinition product) : Void
+    static Register(String id, ValueTuple<GamerServices.StorePlatform, String>[] storeIds) : Void
+    static prop All : Collections.Generic.IReadOnlyList<GamerServices.ProductDefinition> { get }
+sealed class GamerServices.ProductDefinition : IEquatable<GamerServices.ProductDefinition>
+    ctor(String Id, Collections.Generic.IReadOnlyDictionary<GamerServices.StorePlatform, String> StoreIds)
+    prop Id : String { get; set }
+    prop StoreIds : Collections.Generic.IReadOnlyDictionary<GamerServices.StorePlatform, String> { get; set }
+static class GamerServices.PurchaseService
+    static UsePersistentLocalStorage(String gameName) : Void
+    static prop IsStoreAvailable : Boolean { get }
+    static prop LiveProvider : GamerServices.IPurchaseProvider { get; set }
+    static prop LocalProvider : GamerServices.IPurchaseProvider { get; set }
+    static prop Provider : GamerServices.IPurchaseProvider { get }
+enum GamerServices.PurchaseStatus
+    AlreadyOwned = 1
+    Cancelled = 2
+    Failed = 4
+    Pending = 3
+    Purchased = 0
 class GamerServices.SignedInGamer : GamerServices.Gamer
     GetAchievementIcon(String achievementKey) : GamerServices.AchievementIcon
     GetAchievementIconAsync(String achievementKey, Threading.CancellationToken cancellationToken = null) : Threading.Tasks.Task<GamerServices.AchievementIcon>
@@ -183,6 +221,18 @@ class GamerServices.SignedInGamer : GamerServices.Gamer
     prop Privileges : GamerServices.GamerPrivileges { get }
     static prop Current : GamerServices.SignedInGamer { get }
     virtual prop Gamertag : String { get }
+enum GamerServices.StorePlatform
+    Apple = 0
+    Epic = 3
+    Google = 1
+    Steam = 2
+sealed class GamerServices.StoreProduct : IEquatable<GamerServices.StoreProduct>
+    ctor(String Id, String Title, String FormattedPrice, String CurrencyCode, Boolean Owned)
+    prop CurrencyCode : String { get; set }
+    prop FormattedPrice : String { get; set }
+    prop Id : String { get; set }
+    prop Owned : Boolean { get; set }
+    prop Title : String { get; set }
 class Net.AvailableNetworkSession
     ctor(String sessionName, String hostGamertag, Int32 currentGamerCount, Int32 openPublicGamerSlots, Int32 openPrivateGamerSlots, Net.NetworkSessionType sessionType, Collections.Generic.IDictionary<String, Object> sessionProperties, String sessionId, Net.PeerId hostPeer = null, Boolean isPasswordProtected = False)
     prop CurrentGamerCount : Int32 { get }
@@ -227,6 +277,11 @@ class Net.GamerLeavingMessage : Net.INetworkMessage
     prop MessageType : Byte { get }
     prop Reason : String { get; set }
 class Net.GamerLeftEventArgs : EventArgs
+    prop Gamer : Net.NetworkGamer { get }
+class Net.GamerNotRespondingEventArgs : EventArgs
+    prop Gamer : Net.NetworkGamer { get }
+    prop SilentFor : TimeSpan { get }
+class Net.GamerRespondingEventArgs : EventArgs
     prop Gamer : Net.NetworkGamer { get }
 enum Net.GamerType
     Local = 0
@@ -311,6 +366,7 @@ class Net.NetworkGamer : GamerServices.Gamer
     prop Machine : Net.NetworkMachine { get }
     prop RoundtripTime : TimeSpan { get }
     prop SignedInGamer : GamerServices.SignedInGamer { get }
+    prop TimeSinceLastHeard : TimeSpan { get }
     prop UnacknowledgedAge : TimeSpan { get }
     static op_Implicit(Net.NetworkGamer gamer) : GamerServices.SignedInGamer
     virtual Equals(Object obj) : Boolean
@@ -350,6 +406,8 @@ class Net.NetworkSession : IAsyncDisposable, IDisposable, Net.ISessionAdvertiser
     event GameStarted : EventHandler<Net.GameStartedEventArgs>
     event GamerJoined : EventHandler<Net.GamerJoinedEventArgs>
     event GamerLeft : EventHandler<Net.GamerLeftEventArgs>
+    event GamerNotResponding : EventHandler<Net.GamerNotRespondingEventArgs>
+    event GamerResponding : EventHandler<Net.GamerRespondingEventArgs>
     event HostChanged : EventHandler<Net.HostChangedEventArgs>
     event MessageReceived : EventHandler<Net.MessageReceivedEventArgs>
     event SessionEnded : EventHandler<Net.NetworkSessionEndedEventArgs>
@@ -369,6 +427,7 @@ class Net.NetworkSession : IAsyncDisposable, IDisposable, Net.ISessionAdvertiser
     prop Logger : Net.INetworkLogger { get; set }
     prop MaxGamers : Int32 { get }
     prop NetworkTransport : Net.IPeerTransport { get; set }
+    prop NotRespondingTimeout : TimeSpan { get; set }
     prop Password : String { get; set }
     prop PrivateGamerSlots : Int32 { get }
     prop RemoteGamers : Net.GamerCollection { get }
