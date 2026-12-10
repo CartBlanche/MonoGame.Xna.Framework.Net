@@ -313,6 +313,15 @@ namespace Microsoft.Xna.Framework.Net
         public TimeSpan UnacknowledgedAge => session.GetUnacknowledgedAge(this);
 
         /// <summary>
+        /// How long it is since anything was heard from this gamer: game data, a heartbeat, anything. Every
+        /// machine sends a heartbeat every 3 seconds, so for a gamer whose connection is healthy this stays
+        /// under about 3 seconds even when the game has nothing to say. Zero for a local gamer, and for a
+        /// session that does not watch its connections (a <see cref="NetworkSessionType.Local"/> session).
+        /// See <see cref="NetworkSession.NotRespondingTimeout"/> and <see cref="NetworkSession.GamerNotResponding"/>.
+        /// </summary>
+        public TimeSpan TimeSinceLastHeard => session.GetTimeSinceLastHeard(this);
+
+        /// <summary>
         /// Updates the round-trip time (internal use).
         /// </summary>
         internal void UpdateRoundtripTime(TimeSpan newRoundtripTime)

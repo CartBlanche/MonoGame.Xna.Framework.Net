@@ -82,6 +82,41 @@ namespace Microsoft.Xna.Framework.Net
         public event EventHandler<GamerLeftEventArgs>? GamerLeft;
 
         /// <summary>
+        /// Raised, from <see cref="Update"/>, once when nothing has been heard from a remote gamer for longer than
+        /// <see cref="NotRespondingTimeout"/>. A game can tell the player ("Anna is not responding..."), or ignore it.
+        /// The session itself gives up on a gamer who stays quiet for about 9 seconds and raises <see cref="GamerLeft"/>
+        /// (or, on a client that loses the host, <see cref="SessionEnded"/> with <see cref="NetworkSessionEndReason.Disconnected"/>);
+        /// <see cref="GamerResponding"/> is raised instead if the gamer is heard from again first. It is not raised
+        /// again for the same gamer until that has happened. This is not part of XNA.
+        /// </summary>
+        public event EventHandler<GamerNotRespondingEventArgs>? GamerNotResponding;
+
+        /// <summary>Raised, from <see cref="Update"/>, when a gamer who had been reported by <see cref="GamerNotResponding"/> is heard from again. It is not raised for one who left. This is not part of XNA.</summary>
+        public event EventHandler<GamerRespondingEventArgs>? GamerResponding;
+
+        private TimeSpan notRespondingTimeout = TimeSpan.FromSeconds(5);
+        private readonly HashSet<string> notResponding = new HashSet<string>();
+        private readonly object notRespondingLock = new object();
+
+        /// <summary>
+        /// How long a remote gamer may be silent (<see cref="NetworkGamer.TimeSinceLastHeard"/>) before
+        /// <see cref="GamerNotResponding"/> is raised. The default is 5 seconds. Heartbeats arrive every 3 seconds,
+        /// so a value under about 4 seconds reports healthy connections; a value of 9 seconds or more never
+        /// fires, because the session drops the gamer first. This is not part of XNA.
+        /// </summary>
+        /// <exception cref="ArgumentOutOfRangeException">The value is zero or negative.</exception>
+        public TimeSpan NotRespondingTimeout
+        {
+            get => notRespondingTimeout;
+            set
+            {
+                if (value <= TimeSpan.Zero)
+                    throw new ArgumentOutOfRangeException(nameof(value), "The timeout must be longer than zero.");
+                notRespondingTimeout = value;
+            }
+        }
+
+        /// <summary>
         /// XNA raises this when host migration picks a new host. Host migration is not built (see
         /// <see cref="AllowHostMigration"/>), so nothing raises it yet; it is here so code that subscribes compiles.
         /// </summary>
@@ -673,7 +708,45 @@ namespace Microsoft.Xna.Framework.Net
             if (sessionType == NetworkSessionType.Local)
                 ProcessIncomingMessages();
 
+            if (sessionState != NetworkSessionState.Ended)
+                CheckResponsiveness(GetTimeSinceLastHeard);
+
             DrainEvents();
+        }
+
+        // Tells the game about each remote gamer who has gone quiet, or is back, since the last call. The silence is
+        // passed in so that a test can supply it.
+        internal void CheckResponsiveness(Func<NetworkGamer, TimeSpan> silenceOf)
+        {
+            NetworkGamer[] remotes;
+            lock (lockObject)
+                remotes = gamers.Where(g => !g.IsLocal).ToArray();
+
+            TimeSpan limit = notRespondingTimeout;
+            foreach (NetworkGamer gamer in remotes)
+            {
+                TimeSpan silence = silenceOf(gamer);
+                bool silent = silence > limit;
+
+                bool changed;
+                lock (notRespondingLock)
+                    changed = silent ? notResponding.Add(gamer.GamerId) : notResponding.Remove(gamer.GamerId);
+                if (!changed)
+                    continue;
+
+                if (silent)
+                    Raise(() => GamerNotResponding?.Invoke(this, new GamerNotRespondingEventArgs(gamer, silence)));
+                else
+                    Raise(() => GamerResponding?.Invoke(this, new GamerRespondingEventArgs(gamer)));
+            }
+        }
+
+        internal TimeSpan GetTimeSinceLastHeard(NetworkGamer gamer)
+        {
+            // a Local session is in memory: nobody there can go quiet
+            if (gamer.IsLocal || sessionType == NetworkSessionType.Local)
+                return TimeSpan.Zero;
+            return connectionMonitor?.TimeSinceActivity(gamer.GamerId) ?? TimeSpan.Zero;
         }
 
         // Runs what the network threads queued, on the caller's thread. A handler may dispose the
@@ -1778,6 +1851,8 @@ namespace Microsoft.Xna.Framework.Net
             }
             lock (reliableLock)
                 reliableChannels.Remove(gamer.GamerId);
+            lock (notRespondingLock)
+                notResponding.Remove(gamer.GamerId);
             // Notify connection monitor
             connectionMonitor?.OnGamerLeft(gamer);
             OnGamerLeft(gamer);

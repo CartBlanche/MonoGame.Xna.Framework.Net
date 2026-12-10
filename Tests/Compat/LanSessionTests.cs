@@ -232,5 +232,49 @@ namespace Microsoft.Xna.Framework.Net.CompatTests
             Assert.That(ex.JoinError, Is.EqualTo(NetworkSessionJoinError.SessionNotJoinable));
             Assert.That(host.AllGamers.Count, Is.EqualTo(1));
         }
+
+        [Test]
+        public async Task HealthyConnections_AreNeverReportedAsNotResponding()
+        {
+            NetworkSession host = await lan.StartHostAsync(maxGamers: 4);
+            NetworkSession client = await lan.JoinClientAsync();
+            Assert.That(await lan.WaitUntilAsync(() => host.AllGamers.Count == 2 && client.AllGamers.Count == 2));
+
+            int reports = 0;
+            TimeSpan longest = TimeSpan.Zero;
+            host.GamerNotResponding += (s, e) => reports++;
+            client.GamerNotResponding += (s, e) => reports++;
+
+            // long enough for several heartbeats (one every 3 seconds) with the game saying nothing
+            DateTime until = DateTime.UtcNow.AddSeconds(8);
+            await lan.WaitUntilAsync(() =>
+            {
+                TimeSpan now = host.RemoteGamers[0].TimeSinceLastHeard;
+                if (now > longest) longest = now;
+                return DateTime.UtcNow > until;
+            }, 10000);
+
+            Assert.That(reports, Is.EqualTo(0), "a connection that is fine was reported as not responding");
+            Assert.That(longest, Is.LessThan(TimeSpan.FromSeconds(5)), "the longest silence seen on a healthy connection");
+        }
+
+        [Test]
+        public async Task AGamerWhoIsHeardOnlyEveryFewSeconds_IsReportedQuietAndThenBack()
+        {
+            NetworkSession host = await lan.StartHostAsync(maxGamers: 4);
+            NetworkSession client = await lan.JoinClientAsync();
+            Assert.That(await lan.WaitUntilAsync(() => host.AllGamers.Count == 2 && client.AllGamers.Count == 2));
+
+            // with nothing but heartbeats (every 3 seconds) a one second timeout is passed between each pair
+            host.NotRespondingTimeout = TimeSpan.FromSeconds(1);
+            bool quiet = false, back = false;
+            NetworkGamer who = null;
+            host.GamerNotResponding += (s, e) => { quiet = true; who = e.Gamer; };
+            host.GamerResponding += (s, e) => { if (quiet) back = true; };
+
+            Assert.That(await lan.WaitUntilAsync(() => quiet, 12000), "never reported as not responding");
+            Assert.That(who, Is.SameAs(host.RemoteGamers[0]));
+            Assert.That(await lan.WaitUntilAsync(() => back, 12000), "never reported as back");
+        }
     }
 }

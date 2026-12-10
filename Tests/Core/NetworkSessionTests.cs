@@ -119,6 +119,131 @@ namespace Microsoft.Xna.Framework.Net.Tests
             await hostSession.DisposeAsync();
         }
 
+        // ---- not responding: a gamer who has gone quiet is reported once, and again when heard from ----
+
+        static async Task<(NetworkSession host, NetworkGamer remote)> HostWithRemoteAsync()
+        {
+            var host = await NetworkSession.CreateAsync(NetworkSessionType.Local, 1, 4, 0, new Dictionary<string, object>());
+            host.NetworkTransport = new FakeNetworkTransport();
+            host.ProtectLinks = false;
+            host.DispatchIncomingMessage(new MessageReceivedEventArgs(
+                new JoinRequestMessage { GamerId = "Player2", Gamertag = "PlayerTwo" }, Peer(12345)));
+            host.Update();
+            // events are raised as they happen, so that Update(), which runs the real check, does not mix in
+            host.EventDispatchMode = EventDispatchMode.Immediate;
+            return (host, host.RemoteGamers.Single());
+        }
+
+        [Test]
+        public async Task NotResponding_DefaultsToFiveSeconds_AndRejectsZero()
+        {
+            var host = await NetworkSession.CreateAsync(NetworkSessionType.Local, 1, 4, 0, new Dictionary<string, object>());
+
+            Assert.That(host.NotRespondingTimeout, Is.EqualTo(TimeSpan.FromSeconds(5)));
+            Assert.Throws<ArgumentOutOfRangeException>(() => host.NotRespondingTimeout = TimeSpan.Zero);
+            Assert.Throws<ArgumentOutOfRangeException>(() => host.NotRespondingTimeout = TimeSpan.FromSeconds(-1));
+
+            host.NotRespondingTimeout = TimeSpan.FromSeconds(4);
+            Assert.That(host.NotRespondingTimeout, Is.EqualTo(TimeSpan.FromSeconds(4)));
+
+            await host.DisposeAsync();
+        }
+
+        [Test]
+        public async Task TimeSinceLastHeard_IsZero_ForLocalGamersAndLocalSessions()
+        {
+            var (host, remote) = await HostWithRemoteAsync();
+
+            Assert.That(host.LocalGamers[0].TimeSinceLastHeard, Is.EqualTo(TimeSpan.Zero));
+            Assert.That(remote.TimeSinceLastHeard, Is.EqualTo(TimeSpan.Zero), "a Local session does not watch its connections");
+
+            await host.DisposeAsync();
+        }
+
+        [Test]
+        public async Task GamerNotResponding_IsRaisedOnce_WhenSilentLongerThanTheTimeout()
+        {
+            var (host, remote) = await HostWithRemoteAsync();
+            var quiet = new List<GamerNotRespondingEventArgs>();
+            host.GamerNotResponding += (s, e) => quiet.Add(e);
+
+            host.CheckResponsiveness(g => TimeSpan.FromSeconds(4.9));
+            Assert.That(quiet, Is.Empty, "within the 5 second timeout");
+
+            host.CheckResponsiveness(g => TimeSpan.FromSeconds(5.5));
+            host.CheckResponsiveness(g => TimeSpan.FromSeconds(6.5));
+
+            Assert.That(quiet.Count, Is.EqualTo(1), "raised once, not on every check");
+            Assert.That(quiet[0].Gamer, Is.SameAs(remote));
+            Assert.That(quiet[0].SilentFor, Is.EqualTo(TimeSpan.FromSeconds(5.5)));
+
+            await host.DisposeAsync();
+        }
+
+        [Test]
+        public async Task GamerResponding_IsRaised_WhenAQuietGamerIsHeardAgain_ThenNotNotRespondingAgainUntilQuietAgain()
+        {
+            var (host, remote) = await HostWithRemoteAsync();
+            int quiet = 0, back = 0;
+            host.GamerNotResponding += (s, e) => quiet++;
+            host.GamerResponding += (s, e) => { back++; Assert.That(e.Gamer, Is.SameAs(remote)); };
+
+            host.CheckResponsiveness(g => TimeSpan.FromSeconds(6));
+            host.CheckResponsiveness(g => TimeSpan.FromSeconds(0.2));
+            host.CheckResponsiveness(g => TimeSpan.FromSeconds(0.4));
+            Assert.That((quiet, back), Is.EqualTo((1, 1)), "back is raised once, and only after a gamer was reported quiet");
+
+            host.CheckResponsiveness(g => TimeSpan.FromSeconds(7));
+            Assert.That((quiet, back), Is.EqualTo((2, 1)), "a second silence is reported again");
+
+            await host.DisposeAsync();
+        }
+
+        [Test]
+        public async Task GamerResponding_IsNotRaised_ForAGamerWhoNeverWentQuiet()
+        {
+            var (host, remote) = await HostWithRemoteAsync();
+            int back = 0;
+            host.GamerResponding += (s, e) => back++;
+
+            host.CheckResponsiveness(g => TimeSpan.FromSeconds(1));
+            host.CheckResponsiveness(g => TimeSpan.FromSeconds(2));
+
+            Assert.That(back, Is.EqualTo(0));
+
+            await host.DisposeAsync();
+        }
+
+        [Test]
+        public async Task GamerNotResponding_UsesTheTimeoutThatWasSet()
+        {
+            var (host, remote) = await HostWithRemoteAsync();
+            int quiet = 0;
+            host.GamerNotResponding += (s, e) => quiet++;
+            host.NotRespondingTimeout = TimeSpan.FromSeconds(2);
+
+            host.CheckResponsiveness(g => TimeSpan.FromSeconds(1.9));
+            Assert.That(quiet, Is.EqualTo(0));
+            host.CheckResponsiveness(g => TimeSpan.FromSeconds(2.1));
+            Assert.That(quiet, Is.EqualTo(1));
+
+            await host.DisposeAsync();
+        }
+
+        [Test]
+        public async Task GamerNotResponding_IsNotRaisedForALocalGamer()
+        {
+            var (host, remote) = await HostWithRemoteAsync();
+            var who = new List<NetworkGamer>();
+            host.GamerNotResponding += (s, e) => who.Add(e.Gamer);
+
+            host.CheckResponsiveness(g => TimeSpan.FromSeconds(60));
+
+            Assert.That(who, Is.EqualTo(new[] { remote }), "only the remote gamer is watched");
+
+            await host.DisposeAsync();
+        }
+
         static JoinRequestMessage JoinRequest(string id)
         {
             return new JoinRequestMessage { GamerId = id, Gamertag = "Player " + id };
