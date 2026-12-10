@@ -2,7 +2,7 @@
 
 Newest first. See `VERSIONING.md` for what a version number means.
 
-## 1.0.0-preview.2 (not yet published)
+## 1.0.0-preview.2 (2026-12-10)
 
 Wire protocol **1**, unchanged: nothing new goes on the wire. The packages carry this version together, as before.
 
@@ -20,7 +20,7 @@ Wire protocol **1**, unchanged: nothing new goes on the wire. The packages carry
   - A game that needs no message does nothing: nothing changes unless it subscribes. This is not part of XNA. A game no longer needs to
     send its own pings to find out, which `UnacknowledgedAge` required (it only grows while reliable data is waiting for an answer).
 
-## 1.0.0-preview.1 (not yet published)
+## 1.0.0-preview.1 (2026-11-12)
 
 Wire protocol **1**. Nothing has been published before this, so the breaking changes below are relative to the development builds the
 playground games were written against (labelled 0.3.1 in the project files), and matter to those games, not to anyone else.
