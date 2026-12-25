@@ -246,9 +246,23 @@ namespace Microsoft.Xna.Framework.Net
         {
             get
             {
-                var localGamers = gamers.Where(g => g.IsLocal).OfType<LocalNetworkGamer>().ToList();
-                return new LocalGamerCollection(localGamers);
+                // a snapshot, rebuilt only when a gamer joins or leaves, so reading it every frame allocates nothing
+                LocalGamerCollection? view = localGamersView;
+                if (view != null)
+                    return view;
+                lock (lockObject)
+                    return localGamersView ??= new LocalGamerCollection(gamers.Where(g => g.IsLocal).OfType<LocalNetworkGamer>().ToList());
             }
+        }
+
+        private volatile LocalGamerCollection? localGamersView;
+        private volatile GamerCollection? remoteGamersView;
+
+        // call with lockObject held, after changing the gamer list
+        private void InvalidateGamerViews()
+        {
+            localGamersView = null;
+            remoteGamersView = null;
         }
 
         /// <summary>
@@ -258,8 +272,11 @@ namespace Microsoft.Xna.Framework.Net
         {
             get
             {
-                var remoteGamers = gamers.Where(g => !g.IsLocal).ToList();
-                return new GamerCollection(remoteGamers);
+                GamerCollection? view = remoteGamersView;
+                if (view != null)
+                    return view;
+                lock (lockObject)
+                    return remoteGamersView ??= new GamerCollection(gamers.Where(g => !g.IsLocal).ToList());
             }
         }
 
@@ -709,7 +726,7 @@ namespace Microsoft.Xna.Framework.Net
                 ProcessIncomingMessages();
 
             if (sessionState != NetworkSessionState.Ended)
-                CheckResponsiveness(GetTimeSinceLastHeard);
+                CheckResponsiveness(timeSinceLastHeard);
 
             DrainEvents();
         }
@@ -718,13 +735,12 @@ namespace Microsoft.Xna.Framework.Net
         // passed in so that a test can supply it.
         internal void CheckResponsiveness(Func<NetworkGamer, TimeSpan> silenceOf)
         {
-            NetworkGamer[] remotes;
-            lock (lockObject)
-                remotes = gamers.Where(g => !g.IsLocal).ToArray();
+            GamerCollection remotes = RemoteGamers;   // a snapshot: safe to walk while gamers join or leave
 
             TimeSpan limit = notRespondingTimeout;
-            foreach (NetworkGamer gamer in remotes)
+            for (int i = 0; i < remotes.Count; i++)
             {
+                NetworkGamer gamer = remotes[i];
                 TimeSpan silence = silenceOf(gamer);
                 bool silent = silence > limit;
 
@@ -740,6 +756,10 @@ namespace Microsoft.Xna.Framework.Net
                     Raise(() => GamerResponding?.Invoke(this, new GamerRespondingEventArgs(gamer)));
             }
         }
+
+        // made once: passing the method name would allocate a new delegate on every Update
+        private Func<NetworkGamer, TimeSpan>? timeSinceLastHeardDelegate;
+        private Func<NetworkGamer, TimeSpan> timeSinceLastHeard => timeSinceLastHeardDelegate ??= GetTimeSinceLastHeard;
 
         internal TimeSpan GetTimeSinceLastHeard(NetworkGamer gamer)
         {
@@ -1126,6 +1146,7 @@ namespace Microsoft.Xna.Framework.Net
                         logger?.LogInfo($"Accepting join request from {joinRequest.Gamertag} (ID: {joinRequest.GamerId})");
                         var newGamer = new NetworkGamer(this, joinRequest.GamerId, isLocal: false, isHost: false, gamertag: joinRequest.Gamertag);
                         gamers.Add(newGamer);
+                        InvalidateGamerViews();
                         existingGamer = newGamer;
                         isNewGamer = true;
                     }
@@ -1806,6 +1827,7 @@ namespace Microsoft.Xna.Framework.Net
             lock (lockObject)
             {
                 gamers.Add(gamer);
+                InvalidateGamerViews();
             }
             OnGamerJoined(gamer);
         }
@@ -1845,6 +1867,7 @@ namespace Microsoft.Xna.Framework.Net
             lock (lockObject)
             {
                 gamers.Remove(gamer);
+                InvalidateGamerViews();
                 gamerPeers.Remove(gamer.GamerId);
                 remoteMachines.Remove(gamer.GamerId);
                 DropLinkKey(gamer.GamerId);
@@ -2175,6 +2198,7 @@ namespace Microsoft.Xna.Framework.Net
                 peer = new NetworkGamer(this, gamerId, isLocal: false, isHost: false, gamertag: gamertag);
                 peer.AssignId(id);
                 gamers.Add(peer);
+                InvalidateGamerViews();
             }
             OnGamerJoined(peer);
         }
@@ -2415,8 +2439,9 @@ namespace Microsoft.Xna.Framework.Net
                     Buffer.BlockCopy(payload, 1, data, 0, data.Length);
                     Raise(() =>
                     {
-                        foreach (var local in LocalGamers)
-                            local.EnqueueIncomingPacket(data, senderGamer);
+                        LocalGamerCollection locals = LocalGamers;
+                        for (int i = 0; i < locals.Count; i++)
+                            locals[i].EnqueueIncomingPacket(data, senderGamer);
                     });
                     break;
 
@@ -2443,8 +2468,9 @@ namespace Microsoft.Xna.Framework.Net
                         Buffer.BlockCopy(payload, 2, forwarded, 0, forwarded.Length);
                         Raise(() =>
                         {
-                            foreach (var local in LocalGamers)
-                                local.EnqueueIncomingPacket(forwarded, from);
+                            LocalGamerCollection locals = LocalGamers;
+                            for (int i = 0; i < locals.Count; i++)
+                                locals[i].EnqueueIncomingPacket(forwarded, from);
                         });
                     }
                     break;
