@@ -499,8 +499,11 @@ namespace Microsoft.Xna.Framework.Net
             double sample = -1;
 
             // the peer has everything before nextExpected, and what the bitmap marks after it
-            pending.RemoveAll(p =>
+            // (by hand, in place: List.RemoveAll with a lambda would allocate a closure for every acknowledgement)
+            int kept = 0;
+            for (int i = 0; i < pending.Count; i++)
             {
+                PendingPacket p = pending[i];
                 bool acked = IsBefore(p.Sequence, nextExpected);
                 if (!acked)
                 {
@@ -510,8 +513,10 @@ namespace Microsoft.Xna.Framework.Net
 
                 if (acked && p.LastSent == p.FirstSent)
                     sample = now - p.FirstSent;   // the newest such packet is the freshest measurement
-                return acked;
-            });
+                if (!acked)
+                    pending[kept++] = p;
+            }
+            pending.RemoveRange(kept, pending.Count - kept);
 
             if (sample < 0)
                 return 0;

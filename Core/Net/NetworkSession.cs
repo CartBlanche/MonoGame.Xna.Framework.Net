@@ -775,11 +775,18 @@ namespace Microsoft.Xna.Framework.Net
                     continue;
 
                 if (silent)
-                    Raise(() => GamerNotResponding?.Invoke(this, new GamerNotRespondingEventArgs(gamer, silence)));
+                    RaiseNotResponding(gamer, silence);
                 else
-                    Raise(() => GamerResponding?.Invoke(this, new GamerRespondingEventArgs(gamer)));
+                    RaiseResponding(gamer);
             }
         }
+
+        // separate methods, so that the closures are only built when an event is raised and not on every check
+        private void RaiseNotResponding(NetworkGamer gamer, TimeSpan silence) =>
+            Raise(() => GamerNotResponding?.Invoke(this, new GamerNotRespondingEventArgs(gamer, silence)));
+
+        private void RaiseResponding(NetworkGamer gamer) =>
+            Raise(() => GamerResponding?.Invoke(this, new GamerRespondingEventArgs(gamer)));
 
         // made once: passing the method name would allocate a new delegate on every Update
         private Func<NetworkGamer, TimeSpan>? timeSinceLastHeardDelegate;
@@ -2320,21 +2327,26 @@ namespace Microsoft.Xna.Framework.Net
         {
             lock (reliableLock)
             {
-                if (!reliableChannels.TryGetValue(gamer.GamerId, out ReliableChannel? channel))
-                {
-                    string id = gamer.GamerId;
-                    channel = new ReliableChannel(datagram => SendRawToGamer(id, datagram));
-                    channel.Faulted += reason => OnChannelFaulted(id, reason);
-                    channel.RoundtripMeasured += seconds => gamer.UpdateRoundtripTime(TimeSpan.FromSeconds(seconds));
-                    reliableChannels[id] = channel;
-
-                    // resends and acknowledgements need a clock; start it with the first channel
-                    if (reliableTimer == null && !disposed)
-                        reliableTimer = new Timer(_ => TickReliableChannels(), null,
-                            ReliableTickMilliseconds, ReliableTickMilliseconds);
-                }
-                return channel;
+                // the lambdas that wire up a new channel are in CreateReliableChannel: if they were here, the compiler
+                // would build the closure they share at the top of every call, once per datagram sent or received
+                return reliableChannels.TryGetValue(gamer.GamerId, out ReliableChannel? channel) ? channel : CreateReliableChannel(gamer);
             }
+        }
+
+        // call with reliableLock held
+        private ReliableChannel CreateReliableChannel(NetworkGamer gamer)
+        {
+            string id = gamer.GamerId;
+            var channel = new ReliableChannel(datagram => SendRawToGamer(id, datagram));
+            channel.Faulted += reason => OnChannelFaulted(id, reason);
+            channel.RoundtripMeasured += seconds => gamer.UpdateRoundtripTime(TimeSpan.FromSeconds(seconds));
+            reliableChannels[id] = channel;
+
+            // resends and acknowledgements need a clock; start it with the first channel
+            if (reliableTimer == null && !disposed)
+                reliableTimer = new Timer(_ => TickReliableChannels(), null,
+                    ReliableTickMilliseconds, ReliableTickMilliseconds);
+            return channel;
         }
 
         // the channel gave up on a gamer (stopped acknowledging, or broke the protocol): it is as good as gone
@@ -2559,6 +2571,13 @@ namespace Microsoft.Xna.Framework.Net
         }
 
         // The host passes a client's game data on to its target: to a client as Forwarded, or to the host's own gamer
+        private void RelayToLocalGamer(LocalNetworkGamer target, NetworkGamer from, byte[] payload, int offset, int length)
+        {
+            byte[] copy = new byte[length];
+            Buffer.BlockCopy(payload, offset, copy, 0, length);
+            Raise(() => target.EnqueueIncomingPacket(copy, from));
+        }
+
         // the gamer with this short id, found without allocating (a closure per lookup would be one per relayed datagram)
         private NetworkGamer? FindGamerByShortId(byte id, bool remoteOnly)
         {
@@ -2586,9 +2605,7 @@ namespace Microsoft.Xna.Framework.Net
             int length = payload.Length - offset;
             if (target.IsLocal)
             {
-                byte[] copy = new byte[length];
-                Buffer.BlockCopy(payload, offset, copy, 0, length);
-                Raise(() => ((LocalNetworkGamer)target).EnqueueIncomingPacket(copy, from));
+                RelayToLocalGamer((LocalNetworkGamer)target, from, payload, offset, length);
                 return;
             }
 
