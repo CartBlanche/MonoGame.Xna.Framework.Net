@@ -22,7 +22,6 @@ namespace Microsoft.Xna.Framework.Net
         /// <summary>Raised, from <see cref="Update"/> unless <see cref="EventDispatchMode"/> says otherwise, for each network message that arrives, protocol messages included.</summary>
         public event EventHandler<MessageReceivedEventArgs>? MessageReceived;
         private readonly List<NetworkGamer> gamers;
-        private readonly GamerCollection gamerCollection;
         private readonly NetworkSessionType sessionType;
         private readonly int maxGamers;
         private readonly int privateGamerSlots;
@@ -196,7 +195,6 @@ namespace Microsoft.Xna.Framework.Net
             TrackLive(this);
 
             gamers = new List<NetworkGamer>();
-            gamerCollection = new GamerCollection(gamers);
             gamerPeers = new Dictionary<string, PeerId>();
 
             networkTransport = transport ?? new UdpTransport(SystemLinkSessionManager.GamePort);
@@ -235,9 +233,21 @@ namespace Microsoft.Xna.Framework.Net
         }
 
         /// <summary>
-        /// Gets all gamers in the session.
+        /// Gets all gamers in the session, as a snapshot: it does not change while you walk it, so read the property again to see gamers who joined or left.
         /// </summary>
-        public GamerCollection AllGamers => gamerCollection;
+        public GamerCollection AllGamers
+        {
+            // A snapshot, rebuilt only when a gamer joins or leaves: it is safe to walk while the network thread adds
+            // or removes gamers, and reading it every frame allocates nothing. Read the property again to see changes.
+            get
+            {
+                GamerCollection? view = allGamersView;
+                if (view != null)
+                    return view;
+                lock (lockObject)
+                    return allGamersView ??= new GamerCollection(gamers.ToList());
+            }
+        }
 
         /// <summary>
         /// Gets local gamers in the session.
@@ -257,12 +267,14 @@ namespace Microsoft.Xna.Framework.Net
 
         private volatile LocalGamerCollection? localGamersView;
         private volatile GamerCollection? remoteGamersView;
+        private volatile GamerCollection? allGamersView;
 
         // call with lockObject held, after changing the gamer list
         private void InvalidateGamerViews()
         {
             localGamersView = null;
             remoteGamersView = null;
+            allGamersView = null;
         }
 
         /// <summary>
