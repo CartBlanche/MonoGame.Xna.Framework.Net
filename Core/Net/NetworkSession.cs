@@ -55,7 +55,19 @@ namespace Microsoft.Xna.Framework.Net
         private INetworkLogger logger;
 
         // Events raised by the network and timer threads are queued here and raised from Update()
-        private readonly ConcurrentQueue<Action> pendingEvents = new ConcurrentQueue<Action>();
+        // What the network threads hand to Update(): an event to raise, or game data to give the local gamers. Game data
+        // is the common case, so it is a struct of its own and costs no closure.
+        private readonly struct PendingEvent
+        {
+            public readonly Action? Action;
+            public readonly byte[]? Data;
+            public readonly NetworkGamer? Sender;
+
+            public PendingEvent(Action action) { Action = action; Data = null; Sender = null; }
+            public PendingEvent(byte[] data, NetworkGamer? sender) { Action = null; Data = data; Sender = sender; }
+        }
+
+        private readonly ConcurrentQueue<PendingEvent> pendingEvents = new ConcurrentQueue<PendingEvent>();
         private int sessionEndedRaised;
 
         /// <summary>
@@ -785,11 +797,14 @@ namespace Microsoft.Xna.Framework.Net
         // session, so stop as soon as that happens.
         private void DrainEvents()
         {
-            while (!disposed && pendingEvents.TryDequeue(out var action))
+            while (!disposed && pendingEvents.TryDequeue(out PendingEvent pending))
             {
                 try
                 {
-                    action();
+                    if (pending.Action != null)
+                        pending.Action();
+                    else
+                        DeliverToLocalGamers(pending.Data!, pending.Sender);
                 }
                 catch (Exception ex)
                 {
@@ -804,7 +819,23 @@ namespace Microsoft.Xna.Framework.Net
             if (EventDispatchMode == EventDispatchMode.Immediate)
                 action();
             else
-                pendingEvents.Enqueue(action);
+                pendingEvents.Enqueue(new PendingEvent(action));
+        }
+
+        // Queues game data for the local gamers, to be read with ReceiveData(); or hands it over now in Immediate mode
+        private void RaiseData(byte[] data, NetworkGamer? sender)
+        {
+            if (EventDispatchMode == EventDispatchMode.Immediate)
+                DeliverToLocalGamers(data, sender);
+            else
+                pendingEvents.Enqueue(new PendingEvent(data, sender));
+        }
+
+        private void DeliverToLocalGamers(byte[] data, NetworkGamer? sender)
+        {
+            LocalGamerCollection locals = LocalGamers;
+            for (int i = 0; i < locals.Count; i++)
+                locals[i].EnqueueIncomingPacket(data, sender!);
         }
 
         /// <summary>
@@ -2405,7 +2436,15 @@ namespace Microsoft.Xna.Framework.Net
             NetworkGamer? senderGamer = null;
             lock (lockObject)
             {
-                senderGamer = gamers.FirstOrDefault(g => gamerPeers.TryGetValue(g.GamerId, out var ep) && ep == senderEndpoint);
+                GamerCollection all = AllGamers;   // a snapshot, so this walk allocates nothing
+                for (int i = 0; i < all.Count; i++)
+                {
+                    if (gamerPeers.TryGetValue(all[i].GamerId, out PeerId ep) && ep == senderEndpoint)
+                    {
+                        senderGamer = all[i];
+                        break;
+                    }
+                }
             }
 
             if (ProtectLinks)
@@ -2438,8 +2477,8 @@ namespace Microsoft.Xna.Framework.Net
 
             if (senderGamer != null && ReliableChannel.IsChannelByte(data[0]))
             {
-                GetReliableChannel(senderGamer).Receive(data, length, ReliableNow,
-                    payload => ProcessPayload(payload, senderEndpoint, senderGamer));
+                GetReliableChannel(senderGamer).Receive(data, length, ReliableNow, (Session: this, Endpoint: senderEndpoint, Gamer: senderGamer),
+                    DeliverPayload);
             }
             else
             {
@@ -2448,6 +2487,10 @@ namespace Microsoft.Xna.Framework.Net
                 ProcessMessage(length == data.Length ? data : data.AsSpan(0, length).ToArray(), 0, senderEndpoint);
             }
         }
+
+        // made once: a lambda that captures nothing is cached, so receiving a datagram builds no delegate
+        private static readonly Action<byte[], (NetworkSession Session, PeerId Endpoint, NetworkGamer Gamer)> DeliverPayload =
+            static (payload, from) => from.Session.ProcessPayload(payload, from.Endpoint, from.Gamer);
 
         private void ProcessPayload(byte[] payload, PeerId senderEndpoint, NetworkGamer senderGamer)
         {
@@ -2461,12 +2504,7 @@ namespace Microsoft.Xna.Framework.Net
                     // so they can receive it via ReceiveData()
                     byte[] data = new byte[payload.Length - 1];
                     Buffer.BlockCopy(payload, 1, data, 0, data.Length);
-                    Raise(() =>
-                    {
-                        LocalGamerCollection locals = LocalGamers;
-                        for (int i = 0; i < locals.Count; i++)
-                            locals[i].EnqueueIncomingPacket(data, senderGamer);
-                    });
+                    RaiseData(data, senderGamer);
                     break;
 
                 case PayloadKind.Message:
@@ -2490,12 +2528,7 @@ namespace Microsoft.Xna.Framework.Net
                             break;
                         byte[] forwarded = new byte[payload.Length - 2];
                         Buffer.BlockCopy(payload, 2, forwarded, 0, forwarded.Length);
-                        Raise(() =>
-                        {
-                            LocalGamerCollection locals = LocalGamers;
-                            for (int i = 0; i < locals.Count; i++)
-                                locals[i].EnqueueIncomingPacket(forwarded, from);
-                        });
+                        RaiseData(forwarded, from);
                     }
                     break;
 

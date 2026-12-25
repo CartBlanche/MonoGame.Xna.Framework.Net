@@ -258,9 +258,19 @@ namespace Microsoft.Xna.Framework.Net
         /// </summary>
         public void Receive(byte[] datagram, int length, double now, Action<byte[]> deliver)
         {
+            Receive(datagram, length, now, deliver, static (payload, d) => d(payload));
+        }
+
+        /// <summary>
+        /// The same, handing <paramref name="state"/> to <paramref name="deliver"/> with each payload, so a caller can pass
+        /// a delegate it made once (and the state in a struct) instead of a closure per datagram.
+        /// </summary>
+        public void Receive<TState>(byte[] datagram, int length, double now, TState state, Action<byte[], TState> deliver)
+        {
             if (length < 1)
                 return;
 
+            byte[]? single = null;   // the unreliable and sequenced channels deliver at most one payload: no list for it
             List<byte[]>? ready = null;
             List<byte[]>? toSend = null;
             string? fault = null;
@@ -271,7 +281,7 @@ namespace Microsoft.Xna.Framework.Net
                 switch (datagram[0])
                 {
                     case ChannelUnreliable:
-                        ready = new List<byte[]> { Slice(datagram, 1, length - 1) };
+                        single = Slice(datagram, 1, length - 1);
                         break;
 
                     case ChannelSequenced:
@@ -282,7 +292,7 @@ namespace Microsoft.Xna.Framework.Net
                             {
                                 anySequencedReceived = true;
                                 lastSequencedReceived = sequence;
-                                ready = new List<byte[]> { Slice(datagram, 3, length - 3) };
+                                single = Slice(datagram, 3, length - 3);
                             }
                             // otherwise it is older than something already delivered, or a duplicate
                         }
@@ -325,9 +335,14 @@ namespace Microsoft.Xna.Framework.Net
                 foreach (byte[] queued in toSend)
                     sendDatagram(queued);
 
+            if (single != null)
+                deliver(single, state);
+
             if (ready != null)
-                foreach (byte[] payload in ready)
-                    deliver(payload);
+            {
+                for (int i = 0; i < ready.Count; i++)
+                    deliver(ready[i], state);
+            }
         }
 
         /// <summary>
