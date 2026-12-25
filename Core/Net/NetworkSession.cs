@@ -2432,6 +2432,25 @@ namespace Microsoft.Xna.Framework.Net
             if (data == null || length <= 0)
                 return;
 
+            byte[]? scratch = null;
+            try
+            {
+                ProcessIncomingDatagramCore(data, length, senderEndpoint, ref scratch);
+            }
+            finally
+            {
+                if (scratch != null)
+                    unprotectScratch = scratch;   // for the next datagram
+            }
+        }
+
+        // where a protected datagram is unprotected: taken for the datagram and given back after it, so a second caller at
+        // the same time (a test) makes its own, and the receive loop makes none
+        private byte[]? unprotectScratch;
+
+        private void ProcessIncomingDatagramCore(byte[] data, int length, PeerId senderEndpoint, ref byte[]? scratch)
+        {
+
             // Identify sender by endpoint mapping
             NetworkGamer? senderGamer = null;
             lock (lockObject)
@@ -2453,13 +2472,14 @@ namespace Microsoft.Xna.Framework.Net
                 {
                     // protected: only a gamer we gave a key to can have sent it, and only with that key
                     var protector = senderGamer == null ? null : ProtectorFor(senderGamer.GamerId);
-                    if (protector == null || !protector.TryUnprotect(data, length, out var plain))
+                    scratch ??= Interlocked.Exchange(ref unprotectScratch, null) ?? new byte[MaxDatagramSize];
+                    if (protector == null || !protector.TryUnprotect(data, length, scratch))
                     {
                         diagnostics?.RecordPacketRejected();
                         return;
                     }
-                    data = plain;
-                    length = plain.Length;
+                    length -= LinkProtector.Overhead;
+                    data = scratch;
                     if (length == 0)
                         return;
                 }
@@ -2523,7 +2543,7 @@ namespace Microsoft.Xna.Framework.Net
                     {
                         NetworkGamer? from;
                         lock (lockObject)
-                            from = gamers.FirstOrDefault(g => !g.IsLocal && g.HasShortId && g.Id == payload[1]);
+                            from = FindGamerByShortId(payload[1], remoteOnly: true);
                         if (from == null)
                             break;
                         byte[] forwarded = new byte[payload.Length - 2];
@@ -2539,6 +2559,19 @@ namespace Microsoft.Xna.Framework.Net
         }
 
         // The host passes a client's game data on to its target: to a client as Forwarded, or to the host's own gamer
+        // the gamer with this short id, found without allocating (a closure per lookup would be one per relayed datagram)
+        private NetworkGamer? FindGamerByShortId(byte id, bool remoteOnly)
+        {
+            GamerCollection all = AllGamers;
+            for (int i = 0; i < all.Count; i++)
+            {
+                NetworkGamer g = all[i];
+                if (g.HasShortId && g.Id == id && !(remoteOnly && g.IsLocal))
+                    return g;
+            }
+            return null;
+        }
+
         private void RelayToGamer(NetworkGamer from, SendDataOptions options, byte targetId, byte[] payload, int offset)
         {
             if (from == null || from.IsLocal)
@@ -2546,7 +2579,7 @@ namespace Microsoft.Xna.Framework.Net
 
             NetworkGamer? target;
             lock (lockObject)
-                target = gamers.FirstOrDefault(g => g.HasShortId && g.Id == targetId);
+                target = FindGamerByShortId(targetId, remoteOnly: false);
             if (target == null || target == from)
                 return;
 
