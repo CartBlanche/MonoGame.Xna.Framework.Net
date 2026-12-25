@@ -312,6 +312,7 @@ interface Net.IPeerTransport : IDisposable
     abstract Send(Net.PeerId peer, Byte[] data, Int32 length) : Void
     abstract prop IsBound : Boolean { get }
     abstract prop LocalPeer : Net.PeerId { get }
+    virtual ReceiveAsync(Byte[] buffer) : Threading.Tasks.ValueTask<ValueTuple<Int32, Net.PeerId>>
 interface Net.ISessionAdvertiser
     abstract GetAdvertisement() : Net.SessionAdvertisement
 class Net.InviteReceivedEventArgs : EventArgs
@@ -629,6 +630,7 @@ class Net.UdpTransport : IDisposable, Net.IPeerTransport
     Bind() : Void
     Dispose() : Void
     ReceiveAsync() : Threading.Tasks.Task<ValueTuple<Byte[], Net.PeerId>>
+    ReceiveAsync(Byte[] buffer) : Threading.Tasks.ValueTask<ValueTuple<Int32, Net.PeerId>>
     Send(Net.PeerId peer, Byte[] data, Int32 length) : Void
     ctor()
     ctor(Int32 preferredPort)

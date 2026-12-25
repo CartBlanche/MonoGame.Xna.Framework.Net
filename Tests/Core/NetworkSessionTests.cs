@@ -815,6 +815,45 @@ namespace Microsoft.Xna.Framework.Net.Tests
             await session.DisposeAsync();
         }
 
+        [Test]
+        public async Task SendData_ToAll_DoesNotThrow_WhileGamersJoin()
+        {
+            // SendData walked the live gamer list, so a join on the network thread made it throw "Collection was modified"
+            for (int round = 0; round < 20; round++)
+            {
+                var host = await NetworkSession.CreateAsync(NetworkSessionType.SystemLink, 1, 40, 0, new Dictionary<string, object>());
+                host.NetworkTransport = new FakeNetworkTransport();
+                host.ProtectLinks = false;
+                LocalNetworkGamer me = host.LocalGamers[0];
+                Exception? failure = null;
+                bool joining = true;
+
+                var sender = new Thread(() =>
+                {
+                    var writer = new PacketWriter();
+                    try
+                    {
+                        while (Volatile.Read(ref joining))
+                        {
+                            writer.Write((byte)1);
+                            me.SendData(writer, SendDataOptions.None);
+                        }
+                    }
+                    catch (Exception ex) { failure = ex; }
+                });
+                sender.Start();
+
+                for (int i = 0; i < 30; i++)
+                    host.DispatchIncomingMessage(new MessageReceivedEventArgs(JoinRequest("p" + i), Peer(20000 + i)));
+
+                Volatile.Write(ref joining, false);
+                sender.Join();
+                await host.DisposeAsync();
+
+                Assert.That(failure, Is.Null, failure?.ToString());
+            }
+        }
+
         private static NetworkSession CreateNonHostSessionForTests()
         {
             var ctor = typeof(NetworkSession).GetConstructor(

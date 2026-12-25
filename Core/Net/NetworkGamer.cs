@@ -126,7 +126,28 @@ namespace Microsoft.Xna.Framework.Net
         public bool HasVoice => false; // Mock implementation
 
         // Add to NetworkGamer class
-        private readonly Queue<(byte[] Data, NetworkGamer Sender)> incomingPackets = new Queue<(byte[], NetworkGamer)>();
+        // A packet waiting for ReceiveData. Pooled: Data came from ArrayPool and goes back to it once the game has read it.
+        // (Length is how much of Data is the packet; a pooled array is usually longer.)
+        private readonly struct IncomingPacket
+        {
+            public readonly byte[] Data;
+            public readonly int Length;
+            public readonly NetworkGamer Sender;
+            public readonly bool Pooled;
+
+            public IncomingPacket(byte[] data, int length, NetworkGamer sender, bool pooled)
+            {
+                Data = data; Length = length; Sender = sender; Pooled = pooled;
+            }
+
+            public void Release()
+            {
+                if (Pooled)
+                    System.Buffers.ArrayPool<byte>.Shared.Return(Data);
+            }
+        }
+
+        private readonly Queue<IncomingPacket> incomingPackets = new Queue<IncomingPacket>();
 
         internal NetworkGamer(NetworkSession session, string id, bool isLocal, bool isHost, string gamertag)
         {
@@ -153,8 +174,9 @@ namespace Microsoft.Xna.Framework.Net
                 return 0;
 
             sender = packet.Sender;
-            Array.Copy(packet.Data, data, packet.Data.Length);
-            return packet.Data.Length;
+            Array.Copy(packet.Data, data, packet.Length);
+            packet.Release();
+            return packet.Length;
         }
 
         /// <summary>
@@ -179,8 +201,9 @@ namespace Microsoft.Xna.Framework.Net
                 return 0;
 
             sender = packet.Sender;
-            Array.Copy(packet.Data, 0, data, offset, packet.Data.Length);
-            return packet.Data.Length;
+            Array.Copy(packet.Data, 0, data, offset, packet.Length);
+            packet.Release();
+            return packet.Length;
         }
 
         /// <summary>
@@ -202,8 +225,9 @@ namespace Microsoft.Xna.Framework.Net
                 return 0;
 
             sender = packet.Sender;
-            reader.Reset(packet.Data);
-            return packet.Data.Length;
+            reader.Reset(packet.Data, packet.Length);
+            packet.Release();
+            return packet.Length;
         }
 
         /// <summary>
@@ -286,7 +310,24 @@ namespace Microsoft.Xna.Framework.Net
         /// <param name="recipient">The gamer to send to.</param>
         public void SendData(PacketWriter data, SendDataOptions options, NetworkGamer recipient)
         {
-            SendData(data, options, new[] { recipient });
+            if (data == null)
+                throw new ArgumentNullException(nameof(data), "PacketWriter cannot be null.");
+
+            if (!IsValid(options))
+                throw new ArgumentOutOfRangeException(nameof(options), "Invalid send data option.");
+
+            int serializedLength;
+            byte[] serializedData = data.RentData(out serializedLength);
+            try
+            {
+                SendDataInternal(serializedData, serializedLength, options, recipient);
+            }
+            finally
+            {
+                PacketWriter.ReturnRentedData(serializedData);
+            }
+
+            data.Clear(); // empty the writer after sending, as XNA does, so it can be reused for a shorter packet
         }
 
         /// <summary>
@@ -297,7 +338,12 @@ namespace Microsoft.Xna.Framework.Net
         /// <param name="recipient">The gamer to send to.</param>
         public void SendData(byte[] data, SendDataOptions options, NetworkGamer recipient)
         {
-            SendData(data, options, new[] { recipient });
+            ArgumentNullException.ThrowIfNull(data);
+
+            if (!IsValid(options))
+                throw new ArgumentOutOfRangeException(nameof(options), "Invalid send data option.");
+
+            SendDataInternal(data, data.Length, options, recipient);
         }
 
         /// <summary>
@@ -375,6 +421,28 @@ namespace Microsoft.Xna.Framework.Net
                 case NetworkSessionType.Ranked:
                     // Data for all gamers includes the sender, and any other local gamer: XNA documents it so, and
                     // its samples discard what local gamers sent. That data never leaves the machine.
+                    if (recipients is IList<NetworkGamer> list)
+                    {
+                        // a list is walked by index: an interface-typed foreach would allocate its enumerator, and a set to
+                        // spot a local gamer named twice would be another allocation, for what a look back does
+                        for (int i = 0; i < list.Count; i++)
+                        {
+                            NetworkGamer? recipient = list[i];
+                            if (recipient == null)
+                                continue;
+
+                            if (recipient.IsLocal)
+                            {
+                                if (!NamedEarlier(list, i))
+                                    DeliverLocally(recipient, data, dataLength);
+                                continue;
+                            }
+
+                            session.SendDataToGamer(recipient, data, dataLength, options);
+                        }
+                        break;
+                    }
+
                     var local = new HashSet<NetworkGamer>();
                     foreach (var recipient in recipients)
                     {
@@ -395,6 +463,21 @@ namespace Microsoft.Xna.Framework.Net
                 case NetworkSessionType.Local:
                     // Direct in-process delivery to every local gamer (split-screen scenario).
                     // Reliable/in-order semantics are trivially satisfied.
+                    if (recipients is IList<NetworkGamer> localList)
+                    {
+                        for (int i = 0; i < localList.Count; i++)
+                        {
+                            NetworkGamer? recipient = localList[i];
+                            if (recipient == null || !recipient.IsLocal)
+                                continue;
+                            if (NamedEarlier(localList, i))
+                                continue; // avoid duplicate enqueue if recipients enumerates same gamer twice
+
+                            DeliverLocally(recipient, data, dataLength);
+                        }
+                        break;
+                    }
+
                     var delivered = new HashSet<NetworkGamer>();
                     foreach (var recipient in recipients)
                     {
@@ -412,12 +495,50 @@ namespace Microsoft.Xna.Framework.Net
             }
         }
 
+        // true if the gamer at list[index] is also named at an earlier place (recipient lists are short)
+        private static bool NamedEarlier(IList<NetworkGamer> list, int index)
+        {
+            NetworkGamer? gamer = list[index];
+            for (int i = 0; i < index; i++)
+            {
+                if (ReferenceEquals(list[i], gamer))
+                    return true;
+            }
+            return false;
+        }
+
+        // to one gamer: the same as a list holding just that gamer, without making the list
+        private void SendDataInternal(byte[] data, int dataLength, SendDataOptions options, NetworkGamer? recipient)
+        {
+            switch (session.SessionType)
+            {
+                case NetworkSessionType.SystemLink:
+                case NetworkSessionType.PlayerMatch:
+                case NetworkSessionType.Ranked:
+                    if (recipient == null)
+                        break;
+                    if (recipient.IsLocal)
+                        DeliverLocally(recipient, data, dataLength);
+                    else
+                        session.SendDataToGamer(recipient, data, dataLength, options);
+                    break;
+
+                case NetworkSessionType.Local:
+                    if (recipient != null && recipient.IsLocal)
+                        DeliverLocally(recipient, data, dataLength);
+                    break;
+
+                default:
+                    throw new ArgumentOutOfRangeException(null, $"Unsupported session type: {session.SessionType}");
+            }
+        }
+
         // puts a copy of the data in a local gamer's own queue, as if it had arrived, with this gamer as the sender
         private void DeliverLocally(NetworkGamer recipient, byte[] data, int dataLength)
         {
-            var copy = new byte[dataLength];
+            byte[] copy = System.Buffers.ArrayPool<byte>.Shared.Rent(dataLength);
             Buffer.BlockCopy(data, 0, copy, 0, dataLength);
-            recipient.EnqueueIncomingPacket(copy, this);
+            recipient.EnqueueIncomingPacket(copy, dataLength, this, pooled: true);
         }
 
         /// <summary>
@@ -425,26 +546,34 @@ namespace Microsoft.Xna.Framework.Net
         /// </summary>
         internal const int MaxIncomingPackets = 8192;
 
-        internal void EnqueueIncomingPacket(byte[] data, NetworkGamer sender)
+        internal void EnqueueIncomingPacket(byte[] data, NetworkGamer sender) =>
+            EnqueueIncomingPacket(data, data.Length, sender, pooled: false);
+
+        /// <summary>
+        /// Queues a packet for ReceiveData: the first <paramref name="length"/> bytes of <paramref name="data"/>. With
+        /// <paramref name="pooled"/> the array is from <see cref="System.Buffers.ArrayPool{T}.Shared"/> and this gamer
+        /// owns it from here on, returning it to the pool after the game has read the packet (or dropped it).
+        /// </summary>
+        internal void EnqueueIncomingPacket(byte[] data, int length, NetworkGamer sender, bool pooled)
         {
-            bool dropped = false;
+            IncomingPacket? dropped = null;
             lock (incomingPackets)
             {
                 if (incomingPackets.Count >= MaxIncomingPackets)
-                {
-                    incomingPackets.Dequeue();   // the oldest is the least useful to a game that has fallen behind
-                    dropped = true;
-                }
-                incomingPackets.Enqueue((data, sender));
+                    dropped = incomingPackets.Dequeue();   // the oldest is the least useful to a game that has fallen behind
+                incomingPackets.Enqueue(new IncomingPacket(data, length, sender, pooled));
             }
 
-            if (dropped)
+            if (dropped != null)
+            {
+                dropped.Value.Release();
                 session?.Diagnostics?.RecordPacketDropped();
+            }
         }
 
         // room is how many bytes the caller can take. A packet that does not fit is left in the queue
         // and an exception says how big a buffer it needs: truncating would hand the game corrupt data.
-        private bool TryDequeueIncomingPacket(out (byte[] Data, NetworkGamer Sender) packet, int room = int.MaxValue)
+        private bool TryDequeueIncomingPacket(out IncomingPacket packet, int room = int.MaxValue)
         {
             lock (incomingPackets)
             {
@@ -454,7 +583,7 @@ namespace Microsoft.Xna.Framework.Net
                     return false;
                 }
 
-                int needed = incomingPackets.Peek().Data.Length;
+                int needed = incomingPackets.Peek().Length;
                 if (needed > room)
                     throw new ArgumentException(
                         $"The buffer holds {room} bytes but the next packet is {needed} bytes. It stays queued; read it with a larger buffer.");

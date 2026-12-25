@@ -39,9 +39,15 @@ namespace Microsoft.Xna.Framework.Net
         public void Reset(byte[] data)
         {
             ArgumentNullException.ThrowIfNull(data);
+            Reset(data, data.Length);
+        }
+
+        /// <summary>The same for the first <paramref name="length"/> bytes of <paramref name="data"/>, which may be a pooled buffer.</summary>
+        internal void Reset(byte[] data, int length)
+        {
             stream.SetLength(0);
             stream.Position = 0;
-            stream.Write(data, 0, data.Length);
+            stream.Write(data, 0, length);
             stream.Position = 0;
         }
 

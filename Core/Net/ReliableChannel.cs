@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 
@@ -90,7 +91,13 @@ namespace Microsoft.Xna.Framework.Net
         }
 
         readonly object sync = new object();
-        readonly Action<byte[]> sendDatagram;
+        readonly DatagramSender sendDatagram;
+
+        /// <summary>
+        /// Puts the first <c>length</c> bytes of <c>buffer</c> on the wire. The buffer may be reused as soon as it returns,
+        /// so a sender that keeps the datagram must copy it.
+        /// </summary>
+        public delegate void DatagramSender(byte[] buffer, int length);
 
         // sending
         ushort nextSendSequence;
@@ -108,9 +115,16 @@ namespace Microsoft.Xna.Framework.Net
 
         bool faulted;
 
-        public ReliableChannel(Action<byte[]> sendDatagram)
+        public ReliableChannel(DatagramSender sendDatagram)
         {
             this.sendDatagram = sendDatagram ?? throw new ArgumentNullException(nameof(sendDatagram));
+        }
+
+        /// <summary>A channel whose sender wants each datagram as an array of exactly its length.</summary>
+        public ReliableChannel(Action<byte[]> sendDatagram)
+        {
+            ArgumentNullException.ThrowIfNull(sendDatagram);
+            this.sendDatagram = (buffer, length) => sendDatagram(length == buffer.Length ? buffer : Slice(buffer, 0, length));
         }
 
         /// <summary>
@@ -165,34 +179,67 @@ namespace Microsoft.Xna.Framework.Net
         /// <summary>
         /// Send a payload that may be lost or arrive out of order. Limited to one datagram.
         /// </summary>
-        public void SendUnreliable(byte[] payload, int length)
-        {
-            CheckFitsInOneDatagram(length);
+        public void SendUnreliable(byte[] payload, int length) => SendUnreliable(ReadOnlySpan<byte>.Empty, payload, length);
 
-            byte[] datagram = new byte[length + 1];
-            datagram[0] = ChannelUnreliable;
-            Buffer.BlockCopy(payload, 0, datagram, 1, length);
-            sendDatagram(datagram);
+        /// <summary>
+        /// The same for <paramref name="prefix"/> followed by the first <paramref name="length"/> bytes of
+        /// <paramref name="payload"/>, put together in a pooled buffer so that sending allocates nothing.
+        /// </summary>
+        public void SendUnreliable(ReadOnlySpan<byte> prefix, byte[] payload, int length) => SendUnreliable(prefix, payload, 0, length);
+
+        /// <summary>The same for the <paramref name="length"/> bytes of <paramref name="payload"/> from <paramref name="offset"/>.</summary>
+        public void SendUnreliable(ReadOnlySpan<byte> prefix, byte[] payload, int offset, int length)
+        {
+            CheckFitsInOneDatagram(prefix.Length + length);
+
+            int total = 1 + prefix.Length + length;
+            byte[] datagram = ArrayPool<byte>.Shared.Rent(total);
+            try
+            {
+                datagram[0] = ChannelUnreliable;
+                prefix.CopyTo(datagram.AsSpan(1));
+                Buffer.BlockCopy(payload, offset, datagram, 1 + prefix.Length, length);
+                sendDatagram(datagram, total);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(datagram);
+            }
         }
 
         /// <summary>
         /// Send a payload that may be lost, but that is never delivered after a newer one: the receiver
         /// drops anything older than what it has already delivered. Limited to one datagram.
         /// </summary>
-        public void SendSequenced(byte[] payload, int length)
-        {
-            CheckFitsInOneDatagram(length);
+        public void SendSequenced(byte[] payload, int length) => SendSequenced(ReadOnlySpan<byte>.Empty, payload, length);
 
-            byte[] datagram = new byte[length + 3];
-            datagram[0] = ChannelSequenced;
-            lock (sync)
+        /// <summary>The same for <paramref name="prefix"/> followed by the first <paramref name="length"/> bytes of <paramref name="payload"/>, in a pooled buffer.</summary>
+        public void SendSequenced(ReadOnlySpan<byte> prefix, byte[] payload, int length) => SendSequenced(prefix, payload, 0, length);
+
+        /// <summary>The same for the <paramref name="length"/> bytes of <paramref name="payload"/> from <paramref name="offset"/>.</summary>
+        public void SendSequenced(ReadOnlySpan<byte> prefix, byte[] payload, int offset, int length)
+        {
+            CheckFitsInOneDatagram(prefix.Length + length);
+
+            int total = 3 + prefix.Length + length;
+            byte[] datagram = ArrayPool<byte>.Shared.Rent(total);
+            try
             {
-                ushort sequence = nextSequencedSend++;
-                datagram[1] = (byte)sequence;
-                datagram[2] = (byte)(sequence >> 8);
+                datagram[0] = ChannelSequenced;
+                lock (sync)
+                {
+                    ushort sequence = nextSequencedSend++;
+                    datagram[1] = (byte)sequence;
+                    datagram[2] = (byte)(sequence >> 8);
+                }
+                prefix.CopyTo(datagram.AsSpan(3));
+                Buffer.BlockCopy(payload, offset, datagram, 3 + prefix.Length, length);
+                sendDatagram(datagram, total);
             }
-            Buffer.BlockCopy(payload, 0, datagram, 3, length);
-            sendDatagram(datagram);
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(datagram);
+            }
         }
 
         /// <summary>
@@ -249,7 +296,7 @@ namespace Microsoft.Xna.Framework.Net
             }
 
             foreach (byte[] datagram in toSend)
-                sendDatagram(datagram);
+                sendDatagram(datagram, datagram.Length);
         }
 
         /// <summary>
@@ -258,9 +305,27 @@ namespace Microsoft.Xna.Framework.Net
         /// </summary>
         public void Receive(byte[] datagram, int length, double now, Action<byte[]> deliver)
         {
+            Receive(datagram, length, now, deliver,
+                static (buffer, offset, count, d) => d(offset == 0 && count == buffer.Length ? buffer : Slice(buffer, offset, count)));
+        }
+
+        /// <summary>
+        /// Hands over a payload: the <c>length</c> bytes of <c>buffer</c> from <c>offset</c>. The buffer may be the datagram
+        /// itself, which the caller reuses for the next one, so a handler that keeps the payload must copy it.
+        /// </summary>
+        public delegate void PayloadHandler<TState>(byte[] buffer, int offset, int length, TState state);
+
+        /// <summary>
+        /// The same, handing <paramref name="state"/> to <paramref name="deliver"/> with each payload, so a caller can pass
+        /// a delegate it made once (and the state in a struct) instead of a closure per datagram. Unreliable and in-order
+        /// payloads are delivered where they lie in the datagram, without a copy.
+        /// </summary>
+        public void Receive<TState>(byte[] datagram, int length, double now, TState state, PayloadHandler<TState> deliver)
+        {
             if (length < 1)
                 return;
 
+            int singleOffset = -1, singleLength = 0;   // the unreliable and sequenced channels deliver at most one payload: no list for it
             List<byte[]>? ready = null;
             List<byte[]>? toSend = null;
             string? fault = null;
@@ -271,7 +336,8 @@ namespace Microsoft.Xna.Framework.Net
                 switch (datagram[0])
                 {
                     case ChannelUnreliable:
-                        ready = new List<byte[]> { Slice(datagram, 1, length - 1) };
+                        singleOffset = 1;
+                        singleLength = length - 1;
                         break;
 
                     case ChannelSequenced:
@@ -282,7 +348,8 @@ namespace Microsoft.Xna.Framework.Net
                             {
                                 anySequencedReceived = true;
                                 lastSequencedReceived = sequence;
-                                ready = new List<byte[]> { Slice(datagram, 3, length - 3) };
+                                singleOffset = 3;
+                                singleLength = length - 3;
                             }
                             // otherwise it is older than something already delivered, or a duplicate
                         }
@@ -323,11 +390,16 @@ namespace Microsoft.Xna.Framework.Net
 
             if (toSend != null)
                 foreach (byte[] queued in toSend)
-                    sendDatagram(queued);
+                    sendDatagram(queued, queued.Length);
+
+            if (singleOffset >= 0)
+                deliver(datagram, singleOffset, singleLength, state);
 
             if (ready != null)
-                foreach (byte[] payload in ready)
-                    deliver(payload);
+            {
+                for (int i = 0; i < ready.Count; i++)
+                    deliver(ready[i], 0, ready[i].Length, state);
+            }
         }
 
         /// <summary>
@@ -337,7 +409,8 @@ namespace Microsoft.Xna.Framework.Net
         public void Update(double now)
         {
             List<byte[]>? resend = null;
-            byte[]? ack = null;
+            byte[]? ack = null;   // pooled
+            int ackLength = 0;
 
             lock (sync)
             {
@@ -358,15 +431,19 @@ namespace Microsoft.Xna.Framework.Net
                 if (ackDue)
                 {
                     ackDue = false;
-                    ack = BuildAck();
+                    ack = ArrayPool<byte>.Shared.Rent(3 + MaxAckBitmapBytes);
+                    ackLength = BuildAck(ack);
                 }
             }
 
             if (resend != null)
                 foreach (byte[] datagram in resend)
-                    sendDatagram(datagram);
+                    sendDatagram(datagram, datagram.Length);
             if (ack != null)
-                sendDatagram(ack);
+            {
+                try { sendDatagram(ack, ackLength); }
+                finally { ArrayPool<byte>.Shared.Return(ack); }
+            }
         }
 
         // moves queued packets into the send window, giving them their sequence numbers. Call with the lock held.
@@ -484,8 +561,11 @@ namespace Microsoft.Xna.Framework.Net
             double sample = -1;
 
             // the peer has everything before nextExpected, and what the bitmap marks after it
-            pending.RemoveAll(p =>
+            // (by hand, in place: List.RemoveAll with a lambda would allocate a closure for every acknowledgement)
+            int kept = 0;
+            for (int i = 0; i < pending.Count; i++)
             {
+                PendingPacket p = pending[i];
                 bool acked = IsBefore(p.Sequence, nextExpected);
                 if (!acked)
                 {
@@ -495,8 +575,10 @@ namespace Microsoft.Xna.Framework.Net
 
                 if (acked && p.LastSent == p.FirstSent)
                     sample = now - p.FirstSent;   // the newest such packet is the freshest measurement
-                return acked;
-            });
+                if (!acked)
+                    pending[kept++] = p;
+            }
+            pending.RemoveRange(kept, pending.Count - kept);
 
             if (sample < 0)
                 return 0;
@@ -506,25 +588,24 @@ namespace Microsoft.Xna.Framework.Net
         }
 
         // [ack][next expected][which packets after it are held early]. Call with the lock held.
-        byte[] BuildAck()
+        // written into the caller's buffer (at least 3 + MaxAckBitmapBytes long); returns how many bytes are the ack
+        int BuildAck(byte[] ack)
         {
-            byte[] bitmap = new byte[MaxAckBitmapBytes];
+            Array.Clear(ack, 3, MaxAckBitmapBytes);
             int used = 0;
             foreach (ushort sequence in early.Keys)
             {
                 int bit = (ushort)(sequence - nextExpectedSequence) - 1;
                 if (bit < 0 || bit >= MaxAckBitmapBytes * 8)
                     continue;
-                bitmap[bit / 8] |= (byte)(1 << (bit % 8));
+                ack[3 + bit / 8] |= (byte)(1 << (bit % 8));
                 used = Math.Max(used, bit / 8 + 1);
             }
 
-            byte[] ack = new byte[3 + used];
             ack[0] = ChannelAck;
             ack[1] = (byte)nextExpectedSequence;
             ack[2] = (byte)(nextExpectedSequence >> 8);
-            Buffer.BlockCopy(bitmap, 0, ack, 3, used);
-            return ack;
+            return 3 + used;
         }
 
         // true if a comes before b (sequence numbers wrap around)
