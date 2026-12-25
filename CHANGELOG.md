@@ -2,6 +2,28 @@
 
 Newest first. See `VERSIONING.md` for what a version number means.
 
+## 1.0.0-preview.3 (2026-12-25)
+
+Wire protocol **1**, unchanged: nothing new goes on the wire. The packages carry this version together, as before.
+
+### Changed
+
+- **`NetworkSession.AllGamers`, `LocalGamers` and `RemoteGamers` are now snapshots.** Each is rebuilt only when a gamer joins or leaves and
+  is read-only, so a game can loop over it while the network thread adds a gamer. Code that cast the result to a list and changed it will
+  no longer compile or run.
+- **`IPeerTransport` gains a default `ReceiveAsync(byte[] buffer)`** that receives into a buffer the caller owns. `UdpTransport` overrides
+  it; a custom transport keeps working without changes.
+
+### Fixed
+
+- **`NetworkGamer.SendData` to all gamers could throw "Collection was modified"** when a gamer joined during the call.
+
+### Performance
+
+- Steady-state `Update()`, sending and receiving no longer allocate per packet: datagrams are received into one reused buffer, built and
+  protected in pooled buffers, and delivered through pooled copies that `ReceiveData` hands back after reading. Reliable sends still
+  allocate.
+
 ## 1.0.0-preview.2 (2026-12-10)
 
 Wire protocol **1**, unchanged: nothing new goes on the wire. The packages carry this version together, as before.
