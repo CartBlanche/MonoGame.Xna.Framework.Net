@@ -1,6 +1,7 @@
 using System;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 
 namespace Microsoft.Xna.Framework.Net
@@ -68,6 +69,40 @@ namespace Microsoft.Xna.Framework.Net
         {
             var result = await udpClient.ReceiveAsync().ConfigureAwait(false);
             return (result.Buffer, ToPeer(result.RemoteEndPoint));
+        }
+
+        // Peers seen so far, by the address bytes a datagram arrives with, so the "udp:ip:port" name is built once per
+        // peer and not once per datagram. Bounded: a sender who spoofs many addresses costs a string each, not memory forever.
+        private const int MaxKnownPeers = 256;
+        private readonly Dictionary<SocketAddress, PeerId> knownPeers = new Dictionary<SocketAddress, PeerId>();
+        private SocketAddress? receivedFrom;
+
+        /// <summary>
+        /// Receives the next datagram into <paramref name="buffer"/> without allocating once the sender is known.
+        /// Meant for one receive loop: it keeps a single address buffer.
+        /// </summary>
+        /// <exception cref="ObjectDisposedException">The transport was disposed.</exception>
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        public async ValueTask<(int Length, PeerId Sender)> ReceiveAsync(byte[] buffer)
+        {
+            ArgumentNullException.ThrowIfNull(buffer);
+            Socket socket = udpClient.Client;
+            SocketAddress address = receivedFrom ??= new SocketAddress(socket.AddressFamily);
+
+            int length = await socket.ReceiveFromAsync(buffer.AsMemory(), SocketFlags.None, address, default).ConfigureAwait(false);
+
+            if (!knownPeers.TryGetValue(address, out PeerId peer))
+            {
+                var endpoint = (IPEndPoint)new IPEndPoint(socket.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0).Create(address);
+                peer = ToPeer(endpoint);
+                if (knownPeers.Count < MaxKnownPeers)
+                {
+                    var key = new SocketAddress(address.Family, address.Size);
+                    address.Buffer.CopyTo(key.Buffer);
+                    knownPeers[key] = peer;
+                }
+            }
+            return (length, peer);
         }
 
         /// <summary>Closes the socket, which makes a pending <see cref="ReceiveAsync"/> fail.</summary>

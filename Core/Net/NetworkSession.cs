@@ -2387,7 +2387,18 @@ namespace Microsoft.Xna.Framework.Net
         /// </summary>
         internal void ProcessIncomingDatagram(byte[] data, PeerId senderEndpoint)
         {
-            if (data == null || data.Length == 0)
+            if (data == null)
+                return;
+            ProcessIncomingDatagram(data, data.Length, senderEndpoint);
+        }
+
+        /// <summary>
+        /// The same for the first <paramref name="length"/> bytes of <paramref name="data"/>, which the caller reuses
+        /// for the next datagram: nothing here may keep it past the call.
+        /// </summary>
+        internal void ProcessIncomingDatagram(byte[] data, int length, PeerId senderEndpoint)
+        {
+            if (data == null || length <= 0)
                 return;
 
             // Identify sender by endpoint mapping
@@ -2403,13 +2414,14 @@ namespace Microsoft.Xna.Framework.Net
                 {
                     // protected: only a gamer we gave a key to can have sent it, and only with that key
                     var protector = senderGamer == null ? null : ProtectorFor(senderGamer.GamerId);
-                    if (protector == null || !protector.TryUnprotect(data, data.Length, out var plain))
+                    if (protector == null || !protector.TryUnprotect(data, length, out var plain))
                     {
                         diagnostics?.RecordPacketRejected();
                         return;
                     }
                     data = plain;
-                    if (data.Length == 0)
+                    length = plain.Length;
+                    if (length == 0)
                         return;
                 }
                 else if (!IsHandshakeType(data[0]))
@@ -2426,14 +2438,14 @@ namespace Microsoft.Xna.Framework.Net
 
             if (senderGamer != null && ReliableChannel.IsChannelByte(data[0]))
             {
-                GetReliableChannel(senderGamer).Receive(data, data.Length, ReliableNow,
+                GetReliableChannel(senderGamer).Receive(data, length, ReliableNow,
                     payload => ProcessPayload(payload, senderEndpoint, senderGamer));
             }
             else
             {
                 // the handshake (join request, acceptance, rejection) and the leave notice are sent
                 // as they are, outside the channel: a registered message and nothing else
-                ProcessMessage(data, 0, senderEndpoint);
+                ProcessMessage(length == data.Length ? data : data.AsSpan(0, length).ToArray(), 0, senderEndpoint);
             }
         }
 
@@ -2557,12 +2569,16 @@ namespace Microsoft.Xna.Framework.Net
         // a transport that keeps failing is as good as gone: this many failures in a row end the session
         private const int MaxConsecutiveReceiveFailures = 10;
 
+        // the most a UDP datagram can carry
+        private const int MaxDatagramSize = 65535;
+
         private async Task ReceiveLoopAsync(CancellationToken cancellationToken)
         {
             int failures = 0;
+            byte[] data = new byte[MaxDatagramSize];   // every datagram is received into this one buffer
             while (!cancellationToken.IsCancellationRequested)
             {
-                byte[] data;
+                int length;
                 PeerId sender;
                 try
                 {
@@ -2572,7 +2588,7 @@ namespace Microsoft.Xna.Framework.Net
                         networkTransport.Bind();
                     }
 
-                    (data, sender) = await networkTransport.ReceiveAsync().ConfigureAwait(false);
+                    (length, sender) = await networkTransport.ReceiveAsync(data).ConfigureAwait(false);
                     failures = 0;
                 }
                 catch (ObjectDisposedException)
@@ -2610,15 +2626,15 @@ namespace Microsoft.Xna.Framework.Net
                     continue;
                 }
 
-                if (data.Length == 0)
+                if (length == 0)
                     continue;
 
                 try
                 {
                     // Record received packet in diagnostics
-                    diagnostics?.RecordPacketReceived(data.Length);
+                    diagnostics?.RecordPacketReceived(length);
 
-                    ProcessIncomingDatagram(data, sender);
+                    ProcessIncomingDatagram(data, length, sender);
                 }
                 catch (Exception ex)
                 {

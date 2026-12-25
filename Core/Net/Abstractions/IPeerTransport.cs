@@ -32,5 +32,22 @@ namespace Microsoft.Xna.Framework.Net
         /// <see cref="ObjectDisposedException"/>) when the transport is disposed.
         /// </summary>
         Task<(byte[] Data, PeerId Sender)> ReceiveAsync();
+
+        /// <summary>
+        /// Waits for the next datagram from any peer and writes it into <paramref name="buffer"/>, which the caller owns and
+        /// reuses: the result is the number of bytes written and the sender. A datagram that does not fit is cut short.
+        /// Must complete (by throwing <see cref="ObjectDisposedException"/>) when the transport is disposed.
+        /// </summary>
+        /// <remarks>
+        /// The session calls this one, so a transport that can receive into a caller's buffer without allocating should
+        /// override it. The default calls <see cref="ReceiveAsync()"/> and copies, so every transport keeps working.
+        /// </remarks>
+        async ValueTask<(int Length, PeerId Sender)> ReceiveAsync(byte[] buffer)
+        {
+            var (data, sender) = await ReceiveAsync().ConfigureAwait(false);
+            int length = Math.Min(data.Length, buffer.Length);
+            Buffer.BlockCopy(data, 0, buffer, 0, length);
+            return (length, sender);
+        }
     }
 }
