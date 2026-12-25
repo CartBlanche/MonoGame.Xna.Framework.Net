@@ -58,9 +58,27 @@ namespace Microsoft.Xna.Framework.Net
             ArgumentNullException.ThrowIfNull(data);
             if (length < 0 || length > data.Length)
                 throw new ArgumentOutOfRangeException(nameof(length));
-            IPEndPoint endpoint = ToEndPoint(peer) ?? throw new ArgumentException($"{peer} is not a UDP peer.", nameof(peer));
+            SocketAddress address = AddressOf(peer);
+            udpClient.Client.SendTo(data.AsSpan(0, length), SocketFlags.None, address);
+        }
 
-            udpClient.Send(data, length, endpoint);
+        // A peer's socket address, made once: parsing "udp:ip:port" and building the address for every datagram would
+        // allocate for each one. Bounded, like the receive side: past the limit an address is made, used and dropped.
+        private readonly Dictionary<PeerId, SocketAddress> sendAddresses = new Dictionary<PeerId, SocketAddress>();
+
+        private SocketAddress AddressOf(PeerId peer)
+        {
+            lock (sendAddresses)
+            {
+                if (sendAddresses.TryGetValue(peer, out SocketAddress? known))
+                    return known;
+
+                IPEndPoint endpoint = ToEndPoint(peer) ?? throw new ArgumentException($"{peer} is not a UDP peer.", nameof(peer));
+                SocketAddress made = endpoint.Serialize();
+                if (sendAddresses.Count < MaxKnownPeers)
+                    sendAddresses[peer] = made;
+                return made;
+            }
         }
 
         /// <summary>Waits for the next datagram and returns its bytes with the sender as a UDP peer.</summary>
