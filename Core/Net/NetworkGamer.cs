@@ -126,7 +126,28 @@ namespace Microsoft.Xna.Framework.Net
         public bool HasVoice => false; // Mock implementation
 
         // Add to NetworkGamer class
-        private readonly Queue<(byte[] Data, NetworkGamer Sender)> incomingPackets = new Queue<(byte[], NetworkGamer)>();
+        // A packet waiting for ReceiveData. Pooled: Data came from ArrayPool and goes back to it once the game has read it.
+        // (Length is how much of Data is the packet; a pooled array is usually longer.)
+        private readonly struct IncomingPacket
+        {
+            public readonly byte[] Data;
+            public readonly int Length;
+            public readonly NetworkGamer Sender;
+            public readonly bool Pooled;
+
+            public IncomingPacket(byte[] data, int length, NetworkGamer sender, bool pooled)
+            {
+                Data = data; Length = length; Sender = sender; Pooled = pooled;
+            }
+
+            public void Release()
+            {
+                if (Pooled)
+                    System.Buffers.ArrayPool<byte>.Shared.Return(Data);
+            }
+        }
+
+        private readonly Queue<IncomingPacket> incomingPackets = new Queue<IncomingPacket>();
 
         internal NetworkGamer(NetworkSession session, string id, bool isLocal, bool isHost, string gamertag)
         {
@@ -153,8 +174,9 @@ namespace Microsoft.Xna.Framework.Net
                 return 0;
 
             sender = packet.Sender;
-            Array.Copy(packet.Data, data, packet.Data.Length);
-            return packet.Data.Length;
+            Array.Copy(packet.Data, data, packet.Length);
+            packet.Release();
+            return packet.Length;
         }
 
         /// <summary>
@@ -179,8 +201,9 @@ namespace Microsoft.Xna.Framework.Net
                 return 0;
 
             sender = packet.Sender;
-            Array.Copy(packet.Data, 0, data, offset, packet.Data.Length);
-            return packet.Data.Length;
+            Array.Copy(packet.Data, 0, data, offset, packet.Length);
+            packet.Release();
+            return packet.Length;
         }
 
         /// <summary>
@@ -202,8 +225,9 @@ namespace Microsoft.Xna.Framework.Net
                 return 0;
 
             sender = packet.Sender;
-            reader.Reset(packet.Data);
-            return packet.Data.Length;
+            reader.Reset(packet.Data, packet.Length);
+            packet.Release();
+            return packet.Length;
         }
 
         /// <summary>
@@ -512,9 +536,9 @@ namespace Microsoft.Xna.Framework.Net
         // puts a copy of the data in a local gamer's own queue, as if it had arrived, with this gamer as the sender
         private void DeliverLocally(NetworkGamer recipient, byte[] data, int dataLength)
         {
-            var copy = new byte[dataLength];
+            byte[] copy = System.Buffers.ArrayPool<byte>.Shared.Rent(dataLength);
             Buffer.BlockCopy(data, 0, copy, 0, dataLength);
-            recipient.EnqueueIncomingPacket(copy, this);
+            recipient.EnqueueIncomingPacket(copy, dataLength, this, pooled: true);
         }
 
         /// <summary>
@@ -522,26 +546,34 @@ namespace Microsoft.Xna.Framework.Net
         /// </summary>
         internal const int MaxIncomingPackets = 8192;
 
-        internal void EnqueueIncomingPacket(byte[] data, NetworkGamer sender)
+        internal void EnqueueIncomingPacket(byte[] data, NetworkGamer sender) =>
+            EnqueueIncomingPacket(data, data.Length, sender, pooled: false);
+
+        /// <summary>
+        /// Queues a packet for ReceiveData: the first <paramref name="length"/> bytes of <paramref name="data"/>. With
+        /// <paramref name="pooled"/> the array is from <see cref="System.Buffers.ArrayPool{T}.Shared"/> and this gamer
+        /// owns it from here on, returning it to the pool after the game has read the packet (or dropped it).
+        /// </summary>
+        internal void EnqueueIncomingPacket(byte[] data, int length, NetworkGamer sender, bool pooled)
         {
-            bool dropped = false;
+            IncomingPacket? dropped = null;
             lock (incomingPackets)
             {
                 if (incomingPackets.Count >= MaxIncomingPackets)
-                {
-                    incomingPackets.Dequeue();   // the oldest is the least useful to a game that has fallen behind
-                    dropped = true;
-                }
-                incomingPackets.Enqueue((data, sender));
+                    dropped = incomingPackets.Dequeue();   // the oldest is the least useful to a game that has fallen behind
+                incomingPackets.Enqueue(new IncomingPacket(data, length, sender, pooled));
             }
 
-            if (dropped)
+            if (dropped != null)
+            {
+                dropped.Value.Release();
                 session?.Diagnostics?.RecordPacketDropped();
+            }
         }
 
         // room is how many bytes the caller can take. A packet that does not fit is left in the queue
         // and an exception says how big a buffer it needs: truncating would hand the game corrupt data.
-        private bool TryDequeueIncomingPacket(out (byte[] Data, NetworkGamer Sender) packet, int room = int.MaxValue)
+        private bool TryDequeueIncomingPacket(out IncomingPacket packet, int room = int.MaxValue)
         {
             lock (incomingPackets)
             {
@@ -551,7 +583,7 @@ namespace Microsoft.Xna.Framework.Net
                     return false;
                 }
 
-                int needed = incomingPackets.Peek().Data.Length;
+                int needed = incomingPackets.Peek().Length;
                 if (needed > room)
                     throw new ArgumentException(
                         $"The buffer holds {room} bytes but the next packet is {needed} bytes. It stays queued; read it with a larger buffer.");

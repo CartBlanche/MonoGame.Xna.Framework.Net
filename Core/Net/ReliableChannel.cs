@@ -185,7 +185,10 @@ namespace Microsoft.Xna.Framework.Net
         /// The same for <paramref name="prefix"/> followed by the first <paramref name="length"/> bytes of
         /// <paramref name="payload"/>, put together in a pooled buffer so that sending allocates nothing.
         /// </summary>
-        public void SendUnreliable(ReadOnlySpan<byte> prefix, byte[] payload, int length)
+        public void SendUnreliable(ReadOnlySpan<byte> prefix, byte[] payload, int length) => SendUnreliable(prefix, payload, 0, length);
+
+        /// <summary>The same for the <paramref name="length"/> bytes of <paramref name="payload"/> from <paramref name="offset"/>.</summary>
+        public void SendUnreliable(ReadOnlySpan<byte> prefix, byte[] payload, int offset, int length)
         {
             CheckFitsInOneDatagram(prefix.Length + length);
 
@@ -195,7 +198,7 @@ namespace Microsoft.Xna.Framework.Net
             {
                 datagram[0] = ChannelUnreliable;
                 prefix.CopyTo(datagram.AsSpan(1));
-                Buffer.BlockCopy(payload, 0, datagram, 1 + prefix.Length, length);
+                Buffer.BlockCopy(payload, offset, datagram, 1 + prefix.Length, length);
                 sendDatagram(datagram, total);
             }
             finally
@@ -211,7 +214,10 @@ namespace Microsoft.Xna.Framework.Net
         public void SendSequenced(byte[] payload, int length) => SendSequenced(ReadOnlySpan<byte>.Empty, payload, length);
 
         /// <summary>The same for <paramref name="prefix"/> followed by the first <paramref name="length"/> bytes of <paramref name="payload"/>, in a pooled buffer.</summary>
-        public void SendSequenced(ReadOnlySpan<byte> prefix, byte[] payload, int length)
+        public void SendSequenced(ReadOnlySpan<byte> prefix, byte[] payload, int length) => SendSequenced(prefix, payload, 0, length);
+
+        /// <summary>The same for the <paramref name="length"/> bytes of <paramref name="payload"/> from <paramref name="offset"/>.</summary>
+        public void SendSequenced(ReadOnlySpan<byte> prefix, byte[] payload, int offset, int length)
         {
             CheckFitsInOneDatagram(prefix.Length + length);
 
@@ -227,7 +233,7 @@ namespace Microsoft.Xna.Framework.Net
                     datagram[2] = (byte)(sequence >> 8);
                 }
                 prefix.CopyTo(datagram.AsSpan(3));
-                Buffer.BlockCopy(payload, 0, datagram, 3 + prefix.Length, length);
+                Buffer.BlockCopy(payload, offset, datagram, 3 + prefix.Length, length);
                 sendDatagram(datagram, total);
             }
             finally
@@ -299,19 +305,27 @@ namespace Microsoft.Xna.Framework.Net
         /// </summary>
         public void Receive(byte[] datagram, int length, double now, Action<byte[]> deliver)
         {
-            Receive(datagram, length, now, deliver, static (payload, d) => d(payload));
+            Receive(datagram, length, now, deliver,
+                static (buffer, offset, count, d) => d(offset == 0 && count == buffer.Length ? buffer : Slice(buffer, offset, count)));
         }
 
         /// <summary>
-        /// The same, handing <paramref name="state"/> to <paramref name="deliver"/> with each payload, so a caller can pass
-        /// a delegate it made once (and the state in a struct) instead of a closure per datagram.
+        /// Hands over a payload: the <c>length</c> bytes of <c>buffer</c> from <c>offset</c>. The buffer may be the datagram
+        /// itself, which the caller reuses for the next one, so a handler that keeps the payload must copy it.
         /// </summary>
-        public void Receive<TState>(byte[] datagram, int length, double now, TState state, Action<byte[], TState> deliver)
+        public delegate void PayloadHandler<TState>(byte[] buffer, int offset, int length, TState state);
+
+        /// <summary>
+        /// The same, handing <paramref name="state"/> to <paramref name="deliver"/> with each payload, so a caller can pass
+        /// a delegate it made once (and the state in a struct) instead of a closure per datagram. Unreliable and in-order
+        /// payloads are delivered where they lie in the datagram, without a copy.
+        /// </summary>
+        public void Receive<TState>(byte[] datagram, int length, double now, TState state, PayloadHandler<TState> deliver)
         {
             if (length < 1)
                 return;
 
-            byte[]? single = null;   // the unreliable and sequenced channels deliver at most one payload: no list for it
+            int singleOffset = -1, singleLength = 0;   // the unreliable and sequenced channels deliver at most one payload: no list for it
             List<byte[]>? ready = null;
             List<byte[]>? toSend = null;
             string? fault = null;
@@ -322,7 +336,8 @@ namespace Microsoft.Xna.Framework.Net
                 switch (datagram[0])
                 {
                     case ChannelUnreliable:
-                        single = Slice(datagram, 1, length - 1);
+                        singleOffset = 1;
+                        singleLength = length - 1;
                         break;
 
                     case ChannelSequenced:
@@ -333,7 +348,8 @@ namespace Microsoft.Xna.Framework.Net
                             {
                                 anySequencedReceived = true;
                                 lastSequencedReceived = sequence;
-                                single = Slice(datagram, 3, length - 3);
+                                singleOffset = 3;
+                                singleLength = length - 3;
                             }
                             // otherwise it is older than something already delivered, or a duplicate
                         }
@@ -376,13 +392,13 @@ namespace Microsoft.Xna.Framework.Net
                 foreach (byte[] queued in toSend)
                     sendDatagram(queued, queued.Length);
 
-            if (single != null)
-                deliver(single, state);
+            if (singleOffset >= 0)
+                deliver(datagram, singleOffset, singleLength, state);
 
             if (ready != null)
             {
                 for (int i = 0; i < ready.Count; i++)
-                    deliver(ready[i], state);
+                    deliver(ready[i], 0, ready[i].Length, state);
             }
         }
 

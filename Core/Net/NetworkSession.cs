@@ -61,11 +61,16 @@ namespace Microsoft.Xna.Framework.Net
         private readonly struct PendingEvent
         {
             public readonly Action? Action;
-            public readonly byte[]? Data;
+            public readonly byte[]? Data;       // pooled: owned by whoever gets the event
+            public readonly int Length;
             public readonly NetworkGamer? Sender;
+            public readonly LocalNetworkGamer? Target;   // null: every local gamer
 
-            public PendingEvent(Action action) { Action = action; Data = null; Sender = null; }
-            public PendingEvent(byte[] data, NetworkGamer? sender) { Action = null; Data = data; Sender = sender; }
+            public PendingEvent(Action action) { Action = action; Data = null; Length = 0; Sender = null; Target = null; }
+            public PendingEvent(byte[] data, int length, NetworkGamer? sender, LocalNetworkGamer? target)
+            {
+                Action = null; Data = data; Length = length; Sender = sender; Target = target;
+            }
         }
 
         private readonly ConcurrentQueue<PendingEvent> pendingEvents = new ConcurrentQueue<PendingEvent>();
@@ -812,7 +817,7 @@ namespace Microsoft.Xna.Framework.Net
                     if (pending.Action != null)
                         pending.Action();
                     else
-                        DeliverToLocalGamers(pending.Data!, pending.Sender);
+                        DeliverToLocalGamers(pending.Data!, pending.Length, pending.Sender, pending.Target);
                 }
                 catch (Exception ex)
                 {
@@ -831,19 +836,46 @@ namespace Microsoft.Xna.Framework.Net
         }
 
         // Queues game data for the local gamers, to be read with ReceiveData(); or hands it over now in Immediate mode
-        private void RaiseData(byte[] data, NetworkGamer? sender)
+        // `data` is a pooled buffer holding `length` bytes, which the event owns from here on
+        private void RaiseData(byte[] data, int length, NetworkGamer? sender, LocalNetworkGamer? target = null)
         {
             if (EventDispatchMode == EventDispatchMode.Immediate)
-                DeliverToLocalGamers(data, sender);
+                DeliverToLocalGamers(data, length, sender, target);
             else
-                pendingEvents.Enqueue(new PendingEvent(data, sender));
+                pendingEvents.Enqueue(new PendingEvent(data, length, sender, target));
         }
 
-        private void DeliverToLocalGamers(byte[] data, NetworkGamer? sender)
+        // Copies game data (the `length` bytes of `source` from `offset`) into a pooled buffer for the local gamers
+        private void RaiseDataCopy(byte[] source, int offset, int length, NetworkGamer? sender, LocalNetworkGamer? target = null)
         {
+            byte[] copy = ArrayPool<byte>.Shared.Rent(length);
+            Buffer.BlockCopy(source, offset, copy, 0, length);
+            RaiseData(copy, length, sender, target);
+        }
+
+        // Each local gamer owns the buffer it queues, so with more than one (split screen) the others get a copy
+        private void DeliverToLocalGamers(byte[] data, int length, NetworkGamer? sender, LocalNetworkGamer? target)
+        {
+            if (target != null)
+            {
+                target.EnqueueIncomingPacket(data, length, sender!, pooled: true);
+                return;
+            }
+
             LocalGamerCollection locals = LocalGamers;
-            for (int i = 0; i < locals.Count; i++)
-                locals[i].EnqueueIncomingPacket(data, sender!);
+            if (locals.Count == 0)
+            {
+                ArrayPool<byte>.Shared.Return(data);
+                return;
+            }
+
+            for (int i = 0; i < locals.Count - 1; i++)
+            {
+                byte[] copy = ArrayPool<byte>.Shared.Rent(length);
+                Buffer.BlockCopy(data, 0, copy, 0, length);
+                locals[i].EnqueueIncomingPacket(copy, length, sender!, pooled: true);
+            }
+            locals[locals.Count - 1].EnqueueIncomingPacket(data, length, sender!, pooled: true);
         }
 
         /// <summary>
@@ -2261,14 +2293,14 @@ namespace Microsoft.Xna.Framework.Net
                     relay[0] = PayloadKind.Relay;
                     relay[1] = (byte)options;
                     relay[2] = gamer.Id;
-                    SendFramed(host, relay, data, dataLength, options);
+                    SendFramed(host, relay, data, 0, dataLength, options);
                 }
                 return;
             }
 
             Span<byte> header = stackalloc byte[1];
             header[0] = kind;
-            SendFramed(gamer, header, data, dataLength, options);
+            SendFramed(gamer, header, data, 0, dataLength, options);
         }
 
         private NetworkGamer? FindRemoteHost()
@@ -2286,20 +2318,20 @@ namespace Microsoft.Xna.Framework.Net
         // goes through the gamer's channel, which resends reliable data until it is acknowledged and delivers it once and
         // in order. Unreliable and in-order data is put together in a pooled buffer; reliable data has to be kept for
         // resending, so it gets an array of its own.
-        private void SendFramed(NetworkGamer gamer, ReadOnlySpan<byte> prefix, byte[] data, int dataLength, SendDataOptions options)
+        private void SendFramed(NetworkGamer gamer, ReadOnlySpan<byte> prefix, byte[] data, int dataOffset, int dataLength, SendDataOptions options)
         {
             ReliableChannel channel = GetReliableChannel(gamer);
             if ((options & SendDataOptions.Reliable) != 0)
             {
                 byte[] payload = new byte[prefix.Length + dataLength];
                 prefix.CopyTo(payload);
-                Buffer.BlockCopy(data, 0, payload, prefix.Length, dataLength);
+                Buffer.BlockCopy(data, dataOffset, payload, prefix.Length, dataLength);
                 channel.SendReliable(payload, payload.Length, ReliableNow);
             }
             else if ((options & SendDataOptions.InOrder) != 0)
-                channel.SendSequenced(prefix, data, dataLength);
+                channel.SendSequenced(prefix, data, dataOffset, dataLength);
             else
-                channel.SendUnreliable(prefix, data, dataLength);
+                channel.SendUnreliable(prefix, data, dataOffset, dataLength);
         }
 
         // sends a datagram as it is, to the endpoint of the gamer with this id
@@ -2550,61 +2582,52 @@ namespace Microsoft.Xna.Framework.Net
         }
 
         // made once: a lambda that captures nothing is cached, so receiving a datagram builds no delegate
-        private static readonly Action<byte[], (NetworkSession Session, PeerId Endpoint, NetworkGamer Gamer)> DeliverPayload =
-            static (payload, from) => from.Session.ProcessPayload(payload, from.Endpoint, from.Gamer);
+        private static readonly ReliableChannel.PayloadHandler<(NetworkSession Session, PeerId Endpoint, NetworkGamer Gamer)> DeliverPayload =
+            static (buffer, offset, length, from) => from.Session.ProcessPayload(buffer, offset, length, from.Endpoint, from.Gamer);
 
-        private void ProcessPayload(byte[] payload, PeerId senderEndpoint, NetworkGamer senderGamer)
+        // `buffer` holds the payload from `offset` for `length` bytes, and may be the receive buffer: nothing here keeps
+        // it past the call, so whatever is kept is copied
+        private void ProcessPayload(byte[] buffer, int offset, int length, PeerId senderEndpoint, NetworkGamer senderGamer)
         {
-            if (payload.Length == 0)
+            if (length == 0)
                 return;
 
-            switch (payload[0])
+            switch (buffer[offset])
             {
                 case PayloadKind.Application:
                     // game data, handed to the game as it was sent. Enqueue for all local gamers
                     // so they can receive it via ReceiveData()
-                    byte[] data = new byte[payload.Length - 1];
-                    Buffer.BlockCopy(payload, 1, data, 0, data.Length);
-                    RaiseData(data, senderGamer);
+                    RaiseDataCopy(buffer, offset + 1, length - 1, senderGamer);
                     break;
 
                 case PayloadKind.Message:
-                    ProcessMessage(payload, 1, senderEndpoint);
+                    // a framework message is read from an array of its own (these are not the per-frame traffic)
+                    ProcessMessage(offset == 0 && length == buffer.Length ? buffer : buffer.AsSpan(offset, length).ToArray(), 1, senderEndpoint);
                     break;
 
                 case PayloadKind.Relay:
                     // a client asks us, the host, to pass data on to another client
-                    if (IsHost && payload.Length >= 3)
-                        RelayToGamer(senderGamer, (SendDataOptions)payload[1], payload[2], payload, 3);
+                    if (IsHost && length >= 3)
+                        RelayToGamer(senderGamer, (SendDataOptions)buffer[offset + 1], buffer[offset + 2], buffer, offset + 3, length - 3);
                     break;
 
                 case PayloadKind.Forwarded:
                     // the host passes on data from another client
-                    if (!IsHost && senderGamer != null && senderGamer.IsHost && payload.Length >= 2)
+                    if (!IsHost && senderGamer != null && senderGamer.IsHost && length >= 2)
                     {
                         NetworkGamer? from;
                         lock (lockObject)
-                            from = FindGamerByShortId(payload[1], remoteOnly: true);
+                            from = FindGamerByShortId(buffer[offset + 1], remoteOnly: true);
                         if (from == null)
                             break;
-                        byte[] forwarded = new byte[payload.Length - 2];
-                        Buffer.BlockCopy(payload, 2, forwarded, 0, forwarded.Length);
-                        RaiseData(forwarded, from);
+                        RaiseDataCopy(buffer, offset + 2, length - 2, from);
                     }
                     break;
 
                 default:
-                    logger?.LogWarning($"Dropped a packet of unknown kind 0x{payload[0]:X2} from {senderGamer?.Gamertag}");
+                    logger?.LogWarning($"Dropped a packet of unknown kind 0x{buffer[offset]:X2} from {senderGamer?.Gamertag}");
                     break;
             }
-        }
-
-        // The host passes a client's game data on to its target: to a client as Forwarded, or to the host's own gamer
-        private void RelayToLocalGamer(LocalNetworkGamer target, NetworkGamer from, byte[] payload, int offset, int length)
-        {
-            byte[] copy = new byte[length];
-            Buffer.BlockCopy(payload, offset, copy, 0, length);
-            Raise(() => target.EnqueueIncomingPacket(copy, from));
         }
 
         // the gamer with this short id, found without allocating (a closure per lookup would be one per relayed datagram)
@@ -2620,7 +2643,9 @@ namespace Microsoft.Xna.Framework.Net
             return null;
         }
 
-        private void RelayToGamer(NetworkGamer from, SendDataOptions options, byte targetId, byte[] payload, int offset)
+        // The host passes a client's game data (the `length` bytes of `payload` from `offset`) on to its target: to a client
+        // as Forwarded, or to the host's own gamer
+        private void RelayToGamer(NetworkGamer from, SendDataOptions options, byte targetId, byte[] payload, int offset, int length)
         {
             if (from == null || from.IsLocal)
                 return;
@@ -2631,17 +2656,16 @@ namespace Microsoft.Xna.Framework.Net
             if (target == null || target == from)
                 return;
 
-            int length = payload.Length - offset;
             if (target.IsLocal)
             {
-                RelayToLocalGamer((LocalNetworkGamer)target, from, payload, offset, length);
+                RaiseDataCopy(payload, offset, length, from, (LocalNetworkGamer)target);
                 return;
             }
 
-            byte[] forward = new byte[length + 1];
-            forward[0] = from.Id;
-            Buffer.BlockCopy(payload, offset, forward, 1, length);
-            SendPayload(target, PayloadKind.Forwarded, forward, forward.Length, options);
+            Span<byte> forwarded = stackalloc byte[2];
+            forwarded[0] = PayloadKind.Forwarded;
+            forwarded[1] = from.Id;
+            SendFramed(target, forwarded, payload, offset, length, options);
         }
 
         // a registered message starting at offset: the first byte is its type id and it must use up every byte
