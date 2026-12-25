@@ -80,8 +80,7 @@ namespace Microsoft.Xna.Framework.Net.Steam
                     "Running multiple instances under the same Steam account is not a supported peer configuration.");
             }
 
-            var payload = length == data.Length ? data : CopyPrefix(data, length);
-            if (!SteamNetworking.SendP2PPacket(recipient, payload, (uint)payload.Length, EP2PSend.k_EP2PSendUnreliable, DefaultChannel))
+            if (!SteamNetworking.SendP2PPacket(recipient, data, (uint)length, EP2PSend.k_EP2PSendUnreliable, DefaultChannel))
                 throw new InvalidOperationException($"Steam P2P send failed to recipient {recipient.m_SteamID}");
         }
 
@@ -131,13 +130,6 @@ namespace Microsoft.Xna.Framework.Net.Steam
         {
             disposed = true;
             isBound = false;
-        }
-
-        private static byte[] CopyPrefix(byte[] source, int length)
-        {
-            var copy = new byte[length];
-            Buffer.BlockCopy(source, 0, copy, 0, length);
-            return copy;
         }
 
         private void ThrowIfDisposed()

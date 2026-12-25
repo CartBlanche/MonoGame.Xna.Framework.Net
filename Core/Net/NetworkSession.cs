@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Threading.Channels;
 using System.Collections.Concurrent;
 using System.Net;
@@ -2017,7 +2018,10 @@ namespace Microsoft.Xna.Framework.Net
 
         // Every datagram leaves through here, so the simulated latency and loss apply to all of them.
         // (`immediate` is for the goodbye of a session that is going away: it must leave before the transport does)
-        private void Transmit(PeerId peer, byte[] data, bool immediate = false)
+        private void Transmit(PeerId peer, byte[] data, bool immediate = false) => Transmit(peer, data, data.Length, immediate);
+
+        // only the first `length` bytes of `data` are the datagram: it may be a pooled buffer, which the caller reuses
+        private void Transmit(PeerId peer, byte[] data, int length, bool immediate)
         {
             float loss = immediate ? 0 : simulatedPacketLoss;
             if (loss > 0 && Random.Shared.NextDouble() < loss)
@@ -2028,12 +2032,12 @@ namespace Microsoft.Xna.Framework.Net
             bool queued = delayedSends != null && delayedSends.Reader.TryPeek(out _);
             if (latency <= TimeSpan.Zero && (immediate || !queued))
             {
-                networkTransport.Send(peer, data, data.Length);
+                networkTransport.Send(peer, data, length);
                 return;
             }
 
             // the buffer may be reused by the caller once we return
-            byte[] copy = (byte[])data.Clone();
+            byte[] copy = data.AsSpan(0, length).ToArray();
             lock (delayedLock)
             {
                 if (delayedSends == null)
@@ -2186,20 +2190,6 @@ namespace Microsoft.Xna.Framework.Net
             }
         }
 
-        // a datagram as it goes on the wire to a gamer: protected, unless protection is off. null = do not send.
-        private byte[]? ProtectOutgoing(string gamerId, byte[] data)
-        {
-            if (!ProtectLinks)
-                return data;
-            var protector = ProtectorFor(gamerId);
-            if (protector == null)
-            {
-                logger?.LogWarning($"Not sending to {gamerId}: there is no link key for them yet");
-                return null;
-            }
-            return protector.Protect(data, data.Length);
-        }
-
         private byte[]? TakeChallenge(string peerKey)
         {
             lock (securityLock)
@@ -2263,38 +2253,62 @@ namespace Microsoft.Xna.Framework.Net
             // is passed on by the host; the framework's own messages are only ever sent to a direct peer.
             if (!IsHost && !gamer.IsLocal && PeerOf(gamer) == null)
             {
-                NetworkGamer? host;
-                lock (lockObject)
-                    host = gamers.FirstOrDefault(g => g.IsHost && !g.IsLocal);
+                NetworkGamer? host = FindRemoteHost();
 
                 if (kind == PayloadKind.Application && host != null)
                 {
-                    byte[] relayed = new byte[dataLength + 2];
-                    relayed[0] = (byte)options;
-                    relayed[1] = gamer.Id;
-                    Buffer.BlockCopy(data, 0, relayed, 2, dataLength);
-                    SendPayload(host, PayloadKind.Relay, relayed, relayed.Length, options);
+                    Span<byte> relay = stackalloc byte[3];
+                    relay[0] = PayloadKind.Relay;
+                    relay[1] = (byte)options;
+                    relay[2] = gamer.Id;
+                    SendFramed(host, relay, data, dataLength, options);
                 }
                 return;
             }
 
-            byte[] payload = new byte[dataLength + 1];
-            payload[0] = kind;
-            Buffer.BlockCopy(data, 0, payload, 1, dataLength);
+            Span<byte> header = stackalloc byte[1];
+            header[0] = kind;
+            SendFramed(gamer, header, data, dataLength, options);
+        }
 
-            // UDP gives no delivery guarantees, so the data goes through the gamer's channel, which
-            // resends reliable data until it is acknowledged and delivers it once and in order
+        private NetworkGamer? FindRemoteHost()
+        {
+            GamerCollection all = AllGamers;
+            for (int i = 0; i < all.Count; i++)
+            {
+                if (all[i].IsHost && !all[i].IsLocal)
+                    return all[i];
+            }
+            return null;
+        }
+
+        // Sends `prefix` then the first `dataLength` bytes of `data` as one payload. UDP gives no delivery guarantees, so it
+        // goes through the gamer's channel, which resends reliable data until it is acknowledged and delivers it once and
+        // in order. Unreliable and in-order data is put together in a pooled buffer; reliable data has to be kept for
+        // resending, so it gets an array of its own.
+        private void SendFramed(NetworkGamer gamer, ReadOnlySpan<byte> prefix, byte[] data, int dataLength, SendDataOptions options)
+        {
             ReliableChannel channel = GetReliableChannel(gamer);
             if ((options & SendDataOptions.Reliable) != 0)
+            {
+                byte[] payload = new byte[prefix.Length + dataLength];
+                prefix.CopyTo(payload);
+                Buffer.BlockCopy(data, 0, payload, prefix.Length, dataLength);
                 channel.SendReliable(payload, payload.Length, ReliableNow);
+            }
             else if ((options & SendDataOptions.InOrder) != 0)
-                channel.SendSequenced(payload, payload.Length);
+                channel.SendSequenced(prefix, data, dataLength);
             else
-                channel.SendUnreliable(payload, payload.Length);
+                channel.SendUnreliable(prefix, data, dataLength);
         }
 
         // sends a datagram as it is, to the endpoint of the gamer with this id
-        private void SendRawToGamer(string gamerId, byte[] data, bool immediate = false)
+        private void SendRawToGamer(string gamerId, byte[] data, bool immediate = false) =>
+            SendRawToGamer(gamerId, data, data.Length, immediate);
+
+        // The first `length` bytes of `data` are the datagram (`data` may be a pooled buffer). It is protected into a
+        // pooled buffer of its own, so sending allocates nothing.
+        private void SendRawToGamer(string gamerId, byte[] data, int length, bool immediate = false)
         {
             PeerId endpoint;
             lock (lockObject)
@@ -2303,21 +2317,36 @@ namespace Microsoft.Xna.Framework.Net
                     return;
             }
 
-            var protectedData = ProtectOutgoing(gamerId, data);
-            if (protectedData == null)
-                return;
-            data = protectedData;
-
+            byte[]? frame = null;
             try
             {
-                Transmit(endpoint, data, immediate);
+                int sentLength = length;
+                if (ProtectLinks)
+                {
+                    var protector = ProtectorFor(gamerId);
+                    if (protector == null)
+                    {
+                        logger?.LogWarning($"Not sending to {gamerId}: there is no link key for them yet");
+                        return;
+                    }
+                    frame = ArrayPool<byte>.Shared.Rent(LinkProtector.Overhead + length);
+                    sentLength = protector.Protect(data, length, frame);
+                    data = frame;
+                }
+
+                Transmit(endpoint, data, sentLength, immediate);
                 // Record sent packet in diagnostics
-                diagnostics?.RecordPacketSent(data.Length);
+                diagnostics?.RecordPacketSent(sentLength);
             }
             catch (Exception ex)
             {
                 // Use logger
                 logger?.LogError($"Failed to send data to gamer {gamerId}: {ex.Message}", ex);
+            }
+            finally
+            {
+                if (frame != null)
+                    ArrayPool<byte>.Shared.Return(frame);
             }
         }
 
@@ -2337,7 +2366,7 @@ namespace Microsoft.Xna.Framework.Net
         private ReliableChannel CreateReliableChannel(NetworkGamer gamer)
         {
             string id = gamer.GamerId;
-            var channel = new ReliableChannel(datagram => SendRawToGamer(id, datagram));
+            var channel = new ReliableChannel((buffer, length) => SendRawToGamer(id, buffer, length));
             channel.Faulted += reason => OnChannelFaulted(id, reason);
             channel.RoundtripMeasured += seconds => gamer.UpdateRoundtripTime(TimeSpan.FromSeconds(seconds));
             reliableChannels[id] = channel;

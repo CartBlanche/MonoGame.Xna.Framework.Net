@@ -41,11 +41,21 @@ namespace Microsoft.Xna.Framework.Net
         public byte[] Protect(byte[] plain, int length)
         {
             var frame = new byte[Overhead + length];
+            Protect(plain, length, frame);
+            return frame;
+        }
+
+        /// <summary>
+        /// Protects the first <paramref name="length"/> bytes of <paramref name="plain"/> into <paramref name="frame"/>, which must
+        /// hold at least <c>Overhead + length</c> bytes (the caller's to reuse), and returns how many bytes of it are the frame.
+        /// </summary>
+        public int Protect(byte[] plain, int length, byte[] frame)
+        {
             frame[0] = FrameType;
             RandomNumberGenerator.Fill(frame.AsSpan(1, 12));
             lock (gate)
                 aes.Encrypt(frame.AsSpan(1, 12), plain.AsSpan(0, length), frame.AsSpan(13, length), frame.AsSpan(13 + length, 16), sendDirection);
-            return frame;
+            return Overhead + length;
         }
 
         public bool TryUnprotect(byte[] frame, int length, [NotNullWhen(true)] out byte[]? plain)
