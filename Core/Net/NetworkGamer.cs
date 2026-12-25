@@ -286,7 +286,24 @@ namespace Microsoft.Xna.Framework.Net
         /// <param name="recipient">The gamer to send to.</param>
         public void SendData(PacketWriter data, SendDataOptions options, NetworkGamer recipient)
         {
-            SendData(data, options, new[] { recipient });
+            if (data == null)
+                throw new ArgumentNullException(nameof(data), "PacketWriter cannot be null.");
+
+            if (!IsValid(options))
+                throw new ArgumentOutOfRangeException(nameof(options), "Invalid send data option.");
+
+            int serializedLength;
+            byte[] serializedData = data.RentData(out serializedLength);
+            try
+            {
+                SendDataInternal(serializedData, serializedLength, options, recipient);
+            }
+            finally
+            {
+                PacketWriter.ReturnRentedData(serializedData);
+            }
+
+            data.Clear(); // empty the writer after sending, as XNA does, so it can be reused for a shorter packet
         }
 
         /// <summary>
@@ -297,7 +314,12 @@ namespace Microsoft.Xna.Framework.Net
         /// <param name="recipient">The gamer to send to.</param>
         public void SendData(byte[] data, SendDataOptions options, NetworkGamer recipient)
         {
-            SendData(data, options, new[] { recipient });
+            ArgumentNullException.ThrowIfNull(data);
+
+            if (!IsValid(options))
+                throw new ArgumentOutOfRangeException(nameof(options), "Invalid send data option.");
+
+            SendDataInternal(data, data.Length, options, recipient);
         }
 
         /// <summary>
@@ -375,6 +397,28 @@ namespace Microsoft.Xna.Framework.Net
                 case NetworkSessionType.Ranked:
                     // Data for all gamers includes the sender, and any other local gamer: XNA documents it so, and
                     // its samples discard what local gamers sent. That data never leaves the machine.
+                    if (recipients is IList<NetworkGamer> list)
+                    {
+                        // a list is walked by index: an interface-typed foreach would allocate its enumerator, and a set to
+                        // spot a local gamer named twice would be another allocation, for what a look back does
+                        for (int i = 0; i < list.Count; i++)
+                        {
+                            NetworkGamer? recipient = list[i];
+                            if (recipient == null)
+                                continue;
+
+                            if (recipient.IsLocal)
+                            {
+                                if (!NamedEarlier(list, i))
+                                    DeliverLocally(recipient, data, dataLength);
+                                continue;
+                            }
+
+                            session.SendDataToGamer(recipient, data, dataLength, options);
+                        }
+                        break;
+                    }
+
                     var local = new HashSet<NetworkGamer>();
                     foreach (var recipient in recipients)
                     {
@@ -395,6 +439,21 @@ namespace Microsoft.Xna.Framework.Net
                 case NetworkSessionType.Local:
                     // Direct in-process delivery to every local gamer (split-screen scenario).
                     // Reliable/in-order semantics are trivially satisfied.
+                    if (recipients is IList<NetworkGamer> localList)
+                    {
+                        for (int i = 0; i < localList.Count; i++)
+                        {
+                            NetworkGamer? recipient = localList[i];
+                            if (recipient == null || !recipient.IsLocal)
+                                continue;
+                            if (NamedEarlier(localList, i))
+                                continue; // avoid duplicate enqueue if recipients enumerates same gamer twice
+
+                            DeliverLocally(recipient, data, dataLength);
+                        }
+                        break;
+                    }
+
                     var delivered = new HashSet<NetworkGamer>();
                     foreach (var recipient in recipients)
                     {
@@ -405,6 +464,44 @@ namespace Microsoft.Xna.Framework.Net
 
                         DeliverLocally(recipient, data, dataLength);
                     }
+                    break;
+
+                default:
+                    throw new ArgumentOutOfRangeException(null, $"Unsupported session type: {session.SessionType}");
+            }
+        }
+
+        // true if the gamer at list[index] is also named at an earlier place (recipient lists are short)
+        private static bool NamedEarlier(IList<NetworkGamer> list, int index)
+        {
+            NetworkGamer? gamer = list[index];
+            for (int i = 0; i < index; i++)
+            {
+                if (ReferenceEquals(list[i], gamer))
+                    return true;
+            }
+            return false;
+        }
+
+        // to one gamer: the same as a list holding just that gamer, without making the list
+        private void SendDataInternal(byte[] data, int dataLength, SendDataOptions options, NetworkGamer? recipient)
+        {
+            switch (session.SessionType)
+            {
+                case NetworkSessionType.SystemLink:
+                case NetworkSessionType.PlayerMatch:
+                case NetworkSessionType.Ranked:
+                    if (recipient == null)
+                        break;
+                    if (recipient.IsLocal)
+                        DeliverLocally(recipient, data, dataLength);
+                    else
+                        session.SendDataToGamer(recipient, data, dataLength, options);
+                    break;
+
+                case NetworkSessionType.Local:
+                    if (recipient != null && recipient.IsLocal)
+                        DeliverLocally(recipient, data, dataLength);
                     break;
 
                 default:
